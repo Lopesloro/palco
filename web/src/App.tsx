@@ -2,14 +2,22 @@ import { useEffect, useMemo, useState } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { op, token } from './api';
 import { currentFloorId, currentWorkspace, getState, setState, toast, useStore, type State } from './store';
+import { Clock, Crown, Drama, CircleQuestionMark, Layers, Library, Plus, Puzzle, Search, Settings2, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { canvas, err, focusCard, linkSelected, nextAttention, undo } from './actions';
 import { Canvas } from './Canvas';
+import { Palette } from './Palette';
+import { AGENT_ICON, Tile } from './icons';
+import { useTheme } from './theme';
 import { Composer } from './Composer';
 import { Panel } from './Panels';
 import { ComputerBar, SidePanel } from './SidePanel';
-import { DialogHost, Icon, StatusDot, STATUS_LABEL, dialog } from './ui';
+import { DialogHost, StatusDot, STATUS_LABEL, dialog } from './ui';
 import type { Floor, PalcoNode, TerminalData, Workspace } from './types';
 
-const err = (e: unknown) => toast((e as Error).message);
+const PANELS: [NonNullable<State['panel']>, string, LucideIcon][] = [
+  ['routines', 'Rotinas', Clock], ['roles', 'Funções', Drama], ['presets', 'Agentes prontos', Puzzle],
+  ['partituras', 'Partituras', Library], ['settings', 'Configurações', Settings2], ['help', 'Ajuda', CircleQuestionMark],
+];
 
 async function newWorkspace() {
   const home = getState().home;
@@ -47,21 +55,24 @@ function Sidebar({ ws, floorId }: { ws?: Workspace; floorId?: string }) {
   const toggle = (p: State['panel']) => setState({ panel: panel === p ? undefined : p });
   return (
     <nav className="sidebar">
-      <div className="brand"><span className="logo">◐</span> Palco <span className={`conn ${connected ? 'on' : ''}`} title={connected ? 'conectado' : 'reconectando…'} /></div>
-      <h5>Workspaces</h5>
+      <div className="brand"><Logo /> Palco <span className={`conn ${connected ? 'on' : ''}`} title={connected ? 'Conectado' : 'Reconectando'} /></div>
+      <button className="search" onClick={() => setState({ palette: true })}><Search size={14} /> Buscar ou executar <kbd>⌘K</kbd></button>
+      <h5>Workspaces <button className="icon-btn" title="Novo workspace" aria-label="Novo workspace" onClick={() => void newWorkspace()}><Plus size={14} /></button></h5>
       <ul className="ws-list">
         {workspaces.map((w, i) => {
           const terms = w.nodes.filter((n) => n.type === 'terminal');
           const busy = terms.filter((n) => statuses[n.id] === 'busy').length;
+          const waiting = terms.filter((n) => statuses[n.id] === 'attention').length;
           return (
-            <li key={w.id} className={w.id === ws?.id ? 'on' : ''} onClick={() => { setState({ currentWs: w.id }); void op('ws.open', { wsId: w.id }); }} onDoubleClick={() => void workspaceMenu(w)} title={`${w.dir}\n⌘${i + 1} · duplo clique para editar`}>
+            <li key={w.id} className={w.id === ws?.id ? 'on' : ''} onClick={() => { setState({ currentWs: w.id }); void op('ws.open', { wsId: w.id }); }} onDoubleClick={() => void workspaceMenu(w)} title={`${w.dir}\n⌘${i + 1}. Duplo clique para editar`}>
               <span className="name">{w.name}</span>
-              <span className="muted small">{busy ? `${busy}⚡ ` : ''}{terms.length}</span>
+              {waiting > 0 && <span className="count attn">{waiting}</span>}
+              {busy > 0 && <span className="count busy">{busy}</span>}
+              <span className="muted small">{terms.length || ''}</span>
             </li>
           );
         })}
       </ul>
-      <button className="ghost add" onClick={() => void newWorkspace()}>＋ Workspace</button>
 
       {ws && (
         <>
@@ -69,30 +80,38 @@ function Sidebar({ ws, floorId }: { ws?: Workspace; floorId?: string }) {
           <ul className="agent-list">
             {agents.map((a) => {
               const floor = ws.floors.find((f) => f.id === a.floorId);
+              const st = statuses[a.id] ?? 'exited';
               return (
-                <li key={a.id} onClick={() => setState({ focusNode: { id: a.id, at: Date.now() } })} className={a.floorId === floorId ? '' : 'other-floor'}>
-                  <StatusDot status={statuses[a.id]} />
-                  <span className="name">{a.data.maestro ? '★ ' : ''}{a.data.name}</span>
-                  <span className={`small status-label st-${statuses[a.id] ?? 'exited'}`}>{floor && !floor.ground ? `${floor.name} · ` : ''}{STATUS_LABEL[statuses[a.id] ?? 'exited']}</span>
+                <li key={a.id} onClick={() => focusCard(a.id)} className={a.floorId === floorId ? '' : 'other-floor'} title={STATUS_LABEL[st]}>
+                  <Tile icon={AGENT_ICON[a.data.agentType] ?? AGENT_ICON.custom} color={a.data.color} emoji={a.data.icon} />
+                  <span className="name">{a.data.name}</span>
+                  {a.data.maestro && <Crown size={12} className="crown" />}
+                  {floor && !floor.ground && <span className="muted small">{floor.name}</span>}
+                  <StatusDot status={st} />
                 </li>
               );
             })}
-            {!agents.length && <li className="muted small">Nenhum agente ainda.</li>}
+            {!agents.length && <li className="muted none">Nenhum agente ainda</li>}
           </ul>
         </>
       )}
 
       <div className="side-foot">
-        {(['routines', 'roles', 'presets', 'partituras', 'settings', 'help'] as const).map((p) => (
-          <button key={p} className={`ghost ${panel === p ? 'active' : ''}`} onClick={() => toggle(p)}>
-            {{ routines: '⏰ Routines', roles: '🎭 Roles', presets: '🧩 Presets', partituras: '🎼 Partituras', settings: '⚙ Configurações', help: '? Ajuda' }[p]}
-          </button>
-        ))}
-        <div className="muted small ver">v{version}</div>
+        {PANELS.map(([p, label, I]) => <button key={p} className={panel === p ? 'on' : ''} onClick={() => toggle(p)}><I size={15} /> {label}</button>)}
+        <div className="muted small ver">Palco {version}</div>
       </div>
     </nav>
   );
 }
+
+/** Two card ends and the rope between them. */
+export const Logo = ({ size = 22 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden>
+    <path d="M5 6C5 21 19 21 19 6" stroke="url(#logo)" strokeWidth="4.4" strokeLinecap="round" />
+    <circle cx="5" cy="5.6" r="3.1" fill="#3784f4" /><circle cx="19" cy="5.6" r="3.1" fill="#ff4bb2" />
+    <defs><linearGradient id="logo" x1="5" y1="6" x2="19" y2="6" gradientUnits="userSpaceOnUse"><stop stopColor="#3784f4" /><stop offset="1" stopColor="#ff4bb2" /></linearGradient></defs>
+  </svg>
+);
 
 async function newFloor(ws: Workspace) {
   const r = await dialog('Novo andar (cópia isolada do workspace)', [
@@ -133,60 +152,7 @@ async function floorMenu(ws: Workspace, f: Floor) {
   } catch (e) { err(e); }
 }
 
-function AddMenu({ ws, floorId }: { ws: Workspace; floorId: string }) {
-  const presets = useStore((s) => s.config?.presets);
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!open) return;
-    const close = () => setOpen(false);
-    window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
-  }, [open]);
-  const add = async (type: string, extra: Record<string, unknown> = {}) => {
-    setOpen(false);
-    try {
-      if (type === 'portal') {
-        const r = await dialog('Novo portal (navegador)', [{ key: 'url', label: 'Endereço', placeholder: 'localhost:3000 ou https://…' }, { key: 'name', label: 'Nome', value: 'Navegador' }]);
-        if (!r) return;
-        extra = { data: { name: r.name || 'Navegador', url: r.url } };
-      }
-      if (type === 'device') {
-        const r = await dialog('Novo dispositivo', [
-          { key: 'platform', label: 'Tipo', type: 'select', value: 'android', options: [{ value: 'android', label: 'Android (adb: celular ou emulador)' }, { value: 'ios', label: 'Simulador iOS (precisa do Xcode)' }] },
-          { key: 'name', label: 'Nome', value: 'Aparelho' },
-          { key: 'id', label: 'Serial/UDID (opcional)', placeholder: 'vazio = o único conectado' },
-        ]);
-        if (!r) return;
-        extra = { data: { name: r.name || 'Aparelho', platform: r.platform, deviceId: r.id || undefined } };
-      }
-      const n = await op<PalcoNode>('node.add', { wsId: ws.id, type, floorId, ...extra });
-      setState({ focusNode: { id: n.id, at: Date.now() } });
-    } catch (e) { err(e); }
-  };
-  const agents = (presets ?? []).filter((p) => p.quickStart);
-  return (
-    <div className="add-menu" onClick={(e) => e.stopPropagation()}>
-      <button className="primary" onClick={() => setOpen(!open)}>＋ Adicionar</button>
-      {open && (
-        <div className="menu">
-          <div className="menu-title">Agentes</div>
-          {agents.map((p) => (
-            <button key={p.id} onClick={() => void add('terminal', { presetId: p.id })}>
-              <span className="swatch" style={{ background: p.color }} /> {p.name} <span className="muted small">{p.command || 'shell'}</span>
-            </button>
-          ))}
-          <div className="menu-title">Contexto e ferramentas</div>
-          <button onClick={() => void add('note')}>📝 Nota <span className="muted small">texto compartilhado com agentes</span></button>
-          <button onClick={() => void add('portal')}>🌐 Portal <span className="muted small">navegador que você e os agentes usam</span></button>
-          <button onClick={() => void add('device')}>📱 Dispositivo <span className="muted small">Android ou Simulador iOS</span></button>
-        </div>
-      )}
-    </div>
-  );
-}
-
 function TopBar({ ws, floorId }: { ws: Workspace; floorId: string }) {
-  const tool = useStore((s) => s.tool);
   const side = useStore((s) => s.side);
   const attentionCount = useStore((s) => ws.nodes.filter((n) => s.statuses[n.id] === 'attention').length);
   const floor = ws.floors.find((f) => f.id === floorId);
@@ -206,21 +172,15 @@ function TopBar({ ws, floorId }: { ws: Workspace; floorId: string }) {
             {f.status && <span className={`fstate s-${f.status.state ?? 'working'}`} title={f.status.text}>{f.status.progress ?? f.status.state ?? '•'}</span>}
           </button>
         ))}
-        <button className="ghost" title="Novo andar: cópia isolada do projeto (git worktree)" onClick={() => void newFloor(ws)}>＋ andar</button>
+        <button className="ghost" title="Novo andar: cópia isolada do projeto (git worktree)" onClick={() => void newFloor(ws)}><Layers size={14} /> Novo andar</button>
       </div>
       <span className="spacer" />
-      {attentionCount > 0 && <span className="attention-pill" title="Agentes parados esperando uma resposta sua">⚠ {attentionCount} precisa(m) de você</span>}
-      <div className="tools" title="Desenho">
-        <Icon title="Selecionar (Esc)" active={tool === 'select'} onClick={() => setState({ tool: 'select' })}>➤</Icon>
-        <Icon title="Caneta" active={tool === 'pen'} onClick={() => setState({ tool: 'pen' })}>✎</Icon>
-        <Icon title="Seta" active={tool === 'arrow'} onClick={() => setState({ tool: 'arrow' })}>↗</Icon>
-        <Icon title="Retângulo" active={tool === 'rect'} onClick={() => setState({ tool: 'rect' })}>▭</Icon>
-      </div>
+      {attentionCount > 0 && <button className="attention-pill" title="Ir até quem está parado esperando você (⇧⌘A)" onClick={nextAttention}><TriangleAlert size={14} /> {attentionCount === 1 ? '1 agente precisa de você' : `${attentionCount} agentes precisam de você`}</button>}
       <div className="seg">
-        <button className={side === 'activity' ? 'on' : ''} title="O que passa entre os agentes" onClick={() => setState({ side: side === 'activity' ? undefined : 'activity' })}>Atividade</button>
-        <button className={side === 'ombro' ? 'on' : ''} title="Resumos locais das tarefas terminadas" onClick={() => setState({ side: side === 'ombro' ? undefined : 'ombro' })}>Ombro</button>
+        {([['activity', 'Atividade', 'O que passa entre os agentes'], ['card', 'Cartão', 'Ajustes do cartão selecionado'], ['ombro', 'Ombro', 'Resumos locais das tarefas terminadas']] as const).map(([k, label, tip]) => (
+          <button key={k} className={side === k ? 'on' : ''} title={tip} onClick={() => setState({ side: side === k ? undefined : k })}>{label}</button>
+        ))}
       </div>
-      <AddMenu ws={ws} floorId={floorId} />
       {floor?.status?.text && <div className="floor-status muted small">{floor.name}: {floor.status.text}</div>}
     </div>
   );
@@ -230,40 +190,60 @@ function Toasts() {
   const toasts = useStore((s) => s.toasts);
   return (
     <div className="toasts">
-      {toasts.map((t) => <div key={t.id} className="toast"><b>{t.title}</b><div>{t.text}</div></div>)}
+      {toasts.map((t) => (
+        <div key={t.id} className="toast" role="status"><div><b>{t.title}</b><div>{t.text}</div></div>
+          {t.action && <button onClick={() => { t.action!.run(); setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== t.id) })); }}>{t.action.label}</button>}
+        </div>
+      ))}
     </div>
   );
 }
 
+const PLAIN_KEYS: Record<string, () => void> = {
+  v: () => setState({ tool: 'select' }), d: () => setState({ tool: 'pen' }), a: () => setState({ tool: 'arrow' }), r: () => setState({ tool: 'rect' }),
+  n: () => void canvas.current?.add('note'), p: () => void canvas.current?.add('portal'),
+  t: () => void canvas.current?.add('terminal', { presetId: getState().config?.presets.find((x) => x.quickStart)?.id }),
+  g: () => canvas.current?.tidy(), 0: () => canvas.current?.fit(), m: () => setState((s) => ({ minimap: !s.minimap })),
+  f: () => { const id = getState().selection[0]; if (id) canvas.current?.expand(id); },
+  '/': () => document.querySelector<HTMLTextAreaElement>('.composer-dock textarea')?.focus(),
+};
+
 function useShortcuts(ws?: Workspace, floorId?: string) {
   useEffect(() => {
-    const h = async (e: KeyboardEvent) => {
+    const h = (e: KeyboardEvent) => {
       const s = getState();
-      if (!(e.metaKey || e.ctrlKey)) return;
+      const typing = !!(e.target as HTMLElement)?.closest?.('input,textarea,select,[contenteditable],.portal-view,.device-view,.modal');
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (!mod) {
+        // single keys act on the canvas, never while something is being typed
+        if (typing || e.altKey || e.repeat || s.palette || !ws) return;
+        const fn = PLAIN_KEYS[key];
+        if (fn) { e.preventDefault(); fn(); }
+        return;
+      }
+      // Ctrl belongs to the program running in a terminal (Ctrl-K, Ctrl-A…); only ⌘ is ours there
+      if (typing && !e.metaKey) return;
+      if (key === 'k' && !e.altKey) { e.preventDefault(); setState({ palette: !s.palette }); return; }
+      if (key === 'j' && !e.altKey && !e.shiftKey) { e.preventDefault(); PLAIN_KEYS['/'](); return; }
+      if (key === ',') { e.preventDefault(); setState({ panel: s.panel === 'settings' ? undefined : 'settings' }); return; }
+      if (key === 'a' && e.shiftKey) { e.preventDefault(); nextAttention(); return; }
+      if (key === 'z' && !typing && ws) { e.preventDefault(); void undo(ws.id, e.shiftKey); return; }
       if (/^[1-9]$/.test(e.key) && !e.altKey) {
         const w = s.workspaces[Number(e.key) - 1];
         if (w) { e.preventDefault(); setState({ currentWs: w.id }); }
         return;
       }
       if (!ws || !floorId || !e.altKey) return;
-      const k = e.code;
-      if (k === 'KeyT') { e.preventDefault(); const p = s.config?.presets.find((x) => x.quickStart); await op('node.add', { wsId: ws.id, type: 'terminal', floorId, presetId: p?.id }).catch(err); }
-      if (k === 'KeyN') { e.preventDefault(); await op('node.add', { wsId: ws.id, type: 'note', floorId }).catch(err); }
-      if (k === 'KeyL') {
-        e.preventDefault();
-        if (s.selection.length !== 2) return toast('Selecione exatamente dois cards (Shift+clique).');
-        await op('edge.add', { wsId: ws.id, a: s.selection[0], b: s.selection[1] }).catch(err);
-      }
-      if (k === 'KeyB') {
-        e.preventDefault();
-        const members = s.selection.filter((id) => ws.nodes.find((n) => n.id === id)?.type === 'terminal');
-        const r = await dialog('Nova band', [{ key: 'name', label: 'Nome', value: 'Band' }]);
-        if (r) await op('band.create', { wsId: ws.id, name: r.name, members }).catch(err);
-      }
+      const alt: Record<string, () => void> = {
+        KeyT: PLAIN_KEYS.t, KeyN: PLAIN_KEYS.n, KeyL: () => void linkSelected(ws.id),
+        KeyB: () => { op('band.create', { wsId: ws.id, name: 'Banda', members: s.selection.filter((id) => ws.nodes.find((n) => n.id === id)?.type === 'terminal') }).catch(err); },
+      };
+      if (alt[e.code]) { e.preventDefault(); alt[e.code](); }
     };
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [ws?.id, floorId]);
+    window.addEventListener('keydown', h, true);
+    return () => window.removeEventListener('keydown', h, true);
+  }, [ws?.id, ws?.nodes, floorId]);
 }
 
 export function App() {
@@ -272,17 +252,18 @@ export function App() {
   const floorMap = useStore((s) => s.currentFloor);
   const floorId = useMemo(() => currentFloorId({ ...getState(), currentFloor: floorMap }, ws), [ws, floorMap]);
   useShortcuts(ws, floorId);
+  useTheme();
 
   if (!token) {
     return (
       <div className="splash">
-        <h1>◐ Palco</h1>
+        <Logo size={54} /><h1>Palco</h1>
         <p>Abra pelo terminal para entrar com seu token local:</p>
         <pre>palco</pre>
       </div>
     );
   }
-  if (!ready) return <div className="splash"><h1>◐ Palco</h1><p className="muted">Conectando ao serviço local…</p></div>;
+  if (!ready) return <div className="splash"><Logo size={54} /><h1>Palco</h1><p className="muted">Conectando ao serviço local</p></div>;
   return (
     <div className="app">
       <Sidebar ws={ws} floorId={floorId} />
@@ -305,6 +286,7 @@ export function App() {
         )}
       </main>
       <Toasts />
+      <Palette ws={ws} />
       <DialogHost />
     </div>
   );

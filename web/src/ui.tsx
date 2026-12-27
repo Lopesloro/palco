@@ -81,9 +81,9 @@ export function DialogHost() {
   );
 }
 
-export function Icon({ children, title, onClick, active, className }: { children: ReactNode; title: string; onClick?: (e: React.MouseEvent) => void; active?: boolean; className?: string }) {
+export function Icon({ children, title, onClick, active, disabled, className }: { children: ReactNode; title: string; onClick?: (e: React.MouseEvent) => void; active?: boolean; disabled?: boolean; className?: string }) {
   return (
-    <button type="button" className={`icon-btn ${active ? 'active' : ''} ${className ?? ''}`} title={title} aria-label={title} onClick={onClick}>
+    <button type="button" className={`icon-btn ${active ? 'active' : ''} ${className ?? ''}`} title={title} aria-label={title} disabled={disabled} onClick={onClick}>
       {children}
     </button>
   );

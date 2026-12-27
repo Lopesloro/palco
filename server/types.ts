@@ -62,10 +62,19 @@ export interface PalcoNode<T = unknown> {
   createdAt: string;
 }
 
+/** Where a rope is tied on a card: a side and how far along it (0 = top/left end, 1 = bottom/right end). */
+export interface Anchor {
+  side: 't' | 'r' | 'b' | 'l';
+  at: number;
+}
+
 export interface Edge {
   id: string;
   a: string;
   b: string;
+  /** Missing anchors float: the rope leaves from the side that faces the other card. */
+  anchorA?: Anchor;
+  anchorB?: Anchor;
   createdAt: string;
 }
 
@@ -84,7 +93,7 @@ export interface Floor {
   createdAt: string;
 }
 
-export type AgentType = 'claude_code' | 'codex' | 'opencode' | 'gemini' | 'shell' | 'custom';
+export type AgentType = 'claude_code' | 'codex' | 'opencode' | 'gemini' | 'muse' | 'shell' | 'custom';
 
 export interface Preset {
   id: string;
@@ -95,6 +104,41 @@ export interface Preset {
   quickStart: boolean;
   maestro: boolean;
   color: string;
+  /** Role every terminal created from this preset starts with (e.g. Muse as the critic). */
+  roleId?: string;
+}
+
+/** How hard a task is; the orchestrator sends each level to the preset chosen in Settings. */
+export type Tier = 'easy' | 'standard' | 'hard' | 'review';
+
+export interface NvidiaStatus {
+  hasKey: boolean;
+  model: string;
+}
+
+/** A shell command suggested by the NVIDIA model. It only runs after the human approves this exact text. */
+export interface Proposal {
+  id: string;
+  nodeId: string;
+  /** What the human asked for, in their words. */
+  goal: string;
+  /** 1 for the first command of a goal, 2 for the follow-up, and so on. */
+  step: number;
+  /** thinking: waiting for the model; pending: waiting for the human; running: approved, output not settled yet. */
+  status: 'thinking' | 'pending' | 'running' | 'done' | 'rejected' | 'failed';
+  command: string;
+  explain: string;
+  risk: 'low' | 'medium' | 'high';
+  /** Why the risk is not low, in one line. */
+  riskNote?: string;
+  /** What a second model said against the command; null when none answered. safe goes from 0 to 1. */
+  duel?: { safe: number; why?: string; model: string } | null;
+  /** Keep proposing the next step from the command's output (sends that output to NVIDIA). */
+  follow: boolean;
+  /** Final answer when the goal is finished, or the error message when it failed. */
+  message?: string;
+  model: string;
+  at: string;
 }
 
 export interface Role {
@@ -172,7 +216,14 @@ export interface Config {
     theme: 'system' | 'dark' | 'light';
     notifications: boolean;
     ombro?: boolean;
+    /** rope: braided, sags and swings; cable: smooth curve; straight: direct line. */
+    ropeStyle?: 'rope' | 'cable' | 'straight';
+    /** Preset id per task level. */
+    tiers?: Partial<Record<Tier, string>>;
+    nvidiaModel?: string;
   };
+  /** One-time upgrades already applied to this file. */
+  migrations?: string[];
 }
 
 export interface ChatEntry {

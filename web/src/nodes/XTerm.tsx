@@ -5,10 +5,11 @@ import '@xterm/xterm/css/xterm.css';
 import { onMessage, send } from '../api';
 import { getState } from '../store';
 
+// Terminals stay dark in both themes: agents pick their colors for a dark background.
 const THEME = {
-  background: '#0f1115', foreground: '#d7dae0', cursor: '#e8a33d', selectionBackground: '#3a4150',
-  black: '#1b1e24', red: '#e06464', green: '#5fb37a', yellow: '#e8a33d', blue: '#4f9dde', magenta: '#c66bd1', cyan: '#3fb8b0', white: '#d7dae0',
-  brightBlack: '#5c6370', brightRed: '#ff7b7b', brightGreen: '#7fd398', brightYellow: '#ffc062', brightBlue: '#73b6f0', brightMagenta: '#dd8be6', brightCyan: '#5fd6ce', brightWhite: '#ffffff',
+  background: '#101218', foreground: '#dfe2ea', cursor: '#6ea8ff', selectionBackground: '#34405c',
+  black: '#1b1e26', red: '#ff6b85', green: '#4fd394', yellow: '#f7c948', blue: '#6ea8ff', magenta: '#ff7ac8', cyan: '#4bd0dd', white: '#dfe2ea',
+  brightBlack: '#6c7488', brightRed: '#ff93a6', brightGreen: '#7ee6b2', brightYellow: '#ffdc7a', brightBlue: '#97c0ff', brightMagenta: '#ffa3d9', brightCyan: '#7fe3ec', brightWhite: '#ffffff',
 };
 
 export function XTerm({ id }: { id: string }) {
@@ -18,7 +19,7 @@ export function XTerm({ id }: { id: string }) {
       fontFamily: '"SF Mono", Menlo, "JetBrains Mono", monospace',
       fontSize: getState().config?.settings.terminalFontSize ?? 13,
       cursorBlink: true,
-      scrollback: 10000,
+      scrollback: 5000, // same as the server keeps
       theme: THEME,
       allowProposedApi: true,
       macOptionIsMeta: true,

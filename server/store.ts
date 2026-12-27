@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { CONFIG_FILE, PALCO_HOME, WORKSPACES_DIR, wsDir } from './paths.js';
-import type { ChatEntry, Config, Floor, PalcoNode, Preset, Workspace } from './types.js';
+import type { ChatEntry, Config, Floor, PalcoNode, Preset, Role, Tier, Workspace } from './types.js';
 
 export const uid = () => crypto.randomUUID();
 export const now = () => new Date().toISOString();
@@ -24,6 +24,67 @@ export function defaultPresets(): Preset[] {
   ];
 }
 
+const CRITIC_PROMPT = `Você é um revisor exigente. Parta do princípio de que o trabalho está errado até que se prove o contrário.
+
+Como revisar:
+- Abra os arquivos de verdade e rode você mesmo os testes e comandos. O resumo de quem fez não é prova.
+- Procure comportamento errado, casos que faltaram, regressões, falhas de segurança e afirmações sem prova.
+- Não edite nenhum arquivo, a menos que peçam.
+- Não elogie.
+
+Como responder:
+- Liste os achados por gravidade (crítico, alto, médio, baixo). Em cada um: arquivo:linha, como reproduzir e a menor correção possível.
+- Se não achou nada, diga isso com todas as letras.
+- Diga sempre o que você NÃO verificou.
+- Termine com uma linha de veredito e o motivo: "VEREDITO: aprovado" ou "VEREDITO: refazer".`;
+
+const CONDUCTOR_PROMPT = `Você é o orquestrador deste andar do Palco. Rode \`palco list\` para ver quem está aqui e \`palco tiers\` para ver qual modelo atende cada nível.
+
+1. Entenda o pedido. Se ele tiver mais de uma leitura e a escolha mudar o resultado, pergunte ao usuário antes.
+2. Divida em partes que possam ser provadas uma a uma.
+3. Escolha o nível de cada parte pela dificuldade e pelo custo de errar:
+   - easy: mecânico e fácil de conferir;
+   - standard: funcionalidade ou correção normal;
+   - hard: arquitetura, concorrência, segurança, migração de dados ou qualquer coisa que já falhou duas vezes.
+4. Mande com \`palco delegate --level <nível> "tarefa"\`. Diga o objetivo, os arquivos que são dele, os limites e como provar que terminou.
+5. Dois agentes nunca editam o mesmo arquivo. Partes independentes rodam em paralelo: use \`--no-wait\` nelas e em tudo que possa passar do limite de tempo da sua ferramenta de shell; a resposta chega depois como mensagem nova. O que for pequeno, faça você mesmo.
+6. Confira cada resultado nos arquivos de verdade, não no resumo.
+7. Mande o trabalho pronto para \`palco review "o que revisar"\`. Se o veredito for refazer, devolva com os achados e revise de novo, até aprovar ou completar três rodadas.
+8. No fim, conte ao usuário o que ficou pronto, a prova e o que falta.
+
+Pergunte ao usuário antes de qualquer coisa irreversível ou pública: apagar dados, publicar, enviar mensagem, gastar dinheiro, dar push.`;
+
+/** Without the MCP servers of the user's own setup: with a dozen of them, one Claude card takes 1.5 GB instead of 0.15. */
+const LEAN = ' --strict-mcp-config';
+
+/** One-time upgrades. Existing names are reused as they are, never overwritten; returns whether anything ran. */
+export function applyMigrations(config: Config): boolean {
+  config.migrations ??= [];
+  if (config.migrations.includes('palco-2')) return false;
+  const named = <T extends { name: string }>(list: T[], item: T): T => {
+    const mine = list.find((x) => x.name.toLowerCase() === item.name.toLowerCase());
+    if (!mine) list.push(item);
+    return mine ?? item;
+  };
+  const role = (name: string, prompt: string) => named<Role>(config.roles, { id: uid(), name, prompt, scope: 'global' }).id;
+  const preset = (name: string, command: string, color: string, over: Partial<Preset> = {}) => named<Preset>(config.presets, {
+    id: uid(), name, command, agentType: 'claude_code', chat: false, quickStart: false, maestro: false, color, ...over,
+  }).id;
+  const critic = role('Crítico', CRITIC_PROMPT);
+  const conductor = role('Orquestrador', CONDUCTOR_PROMPT);
+  const review = preset('Muse', 'muse', '#e06464', { agentType: 'muse', quickStart: true, roleId: critic });
+  preset('Orquestrador', `claude${LEAN}`, '#c66bd1', { quickStart: true, maestro: true, roleId: conductor });
+  const tiers: Record<Tier, string> = {
+    easy: preset('Claude leve', `claude --model haiku --effort low${LEAN}`, '#5fb37a'),
+    standard: preset('Claude padrão', `claude --model sonnet --effort medium${LEAN}`, '#e8a33d'),
+    hard: preset('Claude forte', `claude --model opus --effort high${LEAN}`, '#3fb8b0'),
+    review,
+  };
+  config.settings.tiers = { ...tiers, ...config.settings.tiers };
+  config.migrations.push('palco-2');
+  return true;
+}
+
 function atomicWrite(file: string, data: string, mode?: number) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -40,12 +101,19 @@ export class Store extends EventEmitter {
     fs.mkdirSync(WORKSPACES_DIR, { recursive: true, mode: 0o700 });
     fs.chmodSync(PALCO_HOME, 0o700);
     if (fs.existsSync(CONFIG_FILE)) {
-      this.config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+      const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
+      this.config = JSON.parse(raw);
       const defaults: Config['settings'] = { idleMs: 2500, terminalFontSize: 13, theme: 'system', notifications: true };
       this.config.settings = Object.assign(defaults, this.config.settings);
       this.config.partituras ??= [];
       this.config.roles ??= [];
       this.config.workspaceOrder ??= [];
+      if (applyMigrations(this.config)) {
+        // the config exactly as it was before the first 2.0 start; an older backup is never replaced
+        const backup = path.join(PALCO_HOME, 'config.before-2.json');
+        if (!fs.existsSync(backup)) fs.writeFileSync(backup, raw, { mode: 0o600, flag: 'wx' });
+        this.saveConfig();
+      }
     } else {
       this.config = {
         version: 1,
@@ -57,6 +125,7 @@ export class Store extends EventEmitter {
         workspaceOrder: [],
         settings: { idleMs: 2500, terminalFontSize: 13, theme: 'system', notifications: true },
       };
+      applyMigrations(this.config);
       this.saveConfig();
     }
     for (const id of fs.readdirSync(WORKSPACES_DIR)) {

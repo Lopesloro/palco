@@ -1,6 +1,6 @@
 ---
 name: palco
-description: Use when running inside a Palco terminal (PALCO_TERMINAL_ID is set) to talk to connected agents, read and write connected notes, recruit teammates, drive browser portals, manage floors (git worktrees) and routines, or reply to a message that came through Palco Chat. Triggers: "ask/tell <agent>", "check on <agent>", "create/update a note", "recruit a team", "open a portal", "create a floor", "schedule a routine", or a message whose header says it came from Palco Chat.
+description: Use when running inside a Palco terminal (PALCO_TERMINAL_ID is set) to talk to connected agents, read and write connected notes, recruit teammates, delegate work by difficulty, ask for a review, drive browser portals, manage floors (git worktrees) and routines, or reply to a message that came through Palco Chat. Triggers: "ask/tell <agent>", "check on <agent>", "create/update a note", "recruit a team", "open a portal", "create a floor", "schedule a routine", or a message whose header says it came from Palco Chat.
 ---
 
 # Palco
@@ -13,7 +13,9 @@ Run `palco help` for every command and `palco debug` if something fails.
 
 It prints who you are (`You:`), the agents, bands, notes (chained notes indented) and portals
 connected to you. Use names exactly as printed; an agent in another workspace is `Name @ Workspace`.
-You can only reach what is connected to you.
+You can only reach what is connected to you. The exception is the floor's **maestro**: it reaches every
+agent, note, portal and band on its floor without ropes, and every agent there can reach it back
+(`palco list` marks those with `sem corda, pelo maestro`). Shell terminals always need a rope.
 
 ## Talking to agents
 
@@ -32,6 +34,22 @@ You can only reach what is connected to you.
   retry after they respond.
 - `ask` returns the agent's last message (or its last screen if it is still talking). Inside a
   network sandbox (Codex), `palco` falls back to a file mailbox on its own; no action needed.
+
+## Delegating by difficulty (maestro only)
+
+- `palco tiers` shows which preset serves each level: `easy` (mechanical, easy to check), `standard`
+  (normal feature or fix), `hard` (architecture, concurrency, security, migrations, or anything that
+  failed twice) and `review` (the critic).
+- `palco delegate --level standard "task" [--name N] [--timeout 30m]` picks an idle agent of that level on
+  your floor or recruits one, sends the task and returns the reply, like `ask`. Say the goal, the files it
+  owns, the limits and how to prove it is done. Never give two agents the same file.
+- For parallel work, or anything that may outlast your shell tool's timeout, add `--no-wait`: it returns
+  once the task is delivered and the answer arrives later as a new message.
+- `palco review "what to review"` sends finished work to the critic. Fix what it finds and review again.
+- Limits: 8 delegated agents per floor (dismiss the ones you no longer need). Agents that are not the
+  maestro cannot delegate; they return their result to whoever asked.
+- Exit code 3 means the new agent stopped on a prompt for the user (login, folder trust). Tell the user and
+  repeat the command after they answer; nothing was sent.
 
 ## Notes (Markdown, shared)
 

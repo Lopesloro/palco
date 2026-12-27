@@ -5,8 +5,9 @@ import crypto from 'node:crypto';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Store, uid } from './store.js';
 import { SessionManager, typePrompt } from './sessions.js';
-import { Core, PalcoError } from './core.js';
+import { Core, PalcoError, nameOf } from './core.js';
 import { Floors } from './floors.js';
+import { History } from './history.js';
 import { Routines } from './routines.js';
 import { Portals } from './portals.js';
 import { Commands } from './commands.js';
@@ -14,6 +15,7 @@ import { importMaestri } from './importer.js';
 import { Computer } from './computer.js';
 import { Devices } from './devices.js';
 import { Ombro } from './ombro.js';
+import { Nvidia } from './nvidia.js';
 import { helperAvailable } from './native.js';
 import { Mailbox } from './mailbox.js';
 import { CLI_BIN_DIR, PALCO_HOME, PKG_ROOT, WEB_DIR } from './paths.js';
@@ -84,6 +86,7 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
 
   const sessions = new SessionManager(store, () => url);
   const core = new Core(store, sessions);
+  const history = new History(core);
   const floors = new Floors(core);
   const routines = new Routines(core);
   const portals = new Portals(core);
@@ -92,6 +95,7 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
   const devices = new Devices(core);
   core.deviceHook = { close: (id) => devices.unwatch(id, true) };
   const ombro = new Ombro(core);
+  const nvidia = new Nvidia(core);
   const commands = new Commands(core, floors, routines, portals, computer, devices, ombro);
   const mailbox = new Mailbox((token) => {
     if (tokenOk(token, store.config.token)) return { human: true };
@@ -133,6 +137,9 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
   sessions.on('data', (_ws, id, data) => broadcast({ t: 'out', id, data }));
   sessions.on('status', (_ws, id, status) => broadcast({ t: 'status', id, status, attention: sessions.get(id)?.attention }));
   core.on('notify', (n) => broadcast({ t: 'notify', ...n }));
+  history.on('change', (wsId: string, undo: number, redo: number) => broadcast({ t: 'history', wsId, undo, redo }));
+  nvidia.on('proposal', (p) => broadcast({ t: 'proposal', p }));
+  nvidia.on('status', (status) => broadcast({ t: 'nvidia', status }));
   core.on('activity', (a) => broadcast({ t: 'activity', a }));
   sessions.on('attention', (_ws: string, id: string, why: string) => {
     const n = core.nodeById(id);
@@ -164,6 +171,7 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
     ws.send(JSON.stringify({
       t: 'hello', version: VERSION, config: publicConfig(), workspaces: store.orderedWorkspaces(), statuses, home: process.env.HOME,
       computer: computer.list(), ombro: ombro.entries.slice(0, 20), helper: helperAvailable(),
+      history: history.all(), nvidia: nvidia.status(), proposals: nvidia.list(),
       activity: core.activity.slice(-150), attention: Object.fromEntries([...sessions.sessions.values()].filter((s) => s.attention).map((s) => [s.nodeId, s.attention])),
     }));
     ws.on('message', (raw) => {
@@ -181,6 +189,7 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
       } else if (m.t === 'device-input') {
         devices.input(id, m.ev as never).catch((e) => ws.send(JSON.stringify({ t: 'portal-error', id, error: (e as Error).message })));
       } else if (m.t === 'watch') {
+        if (ws.watching!.has(id)) return; // one viewer per tab, however often it asks
         ws.watching!.add(id);
         portals.watch(id).catch((e) => ws.send(JSON.stringify({ t: 'portal-error', id, error: (e as Error).message })));
       } else if (m.t === 'unwatch') {
@@ -202,7 +211,19 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
   });
 
   // ------------------------------------------------------------------ ops
+  const quoted = (id: string) => { const n = core.nodeById(id); return n && nameOf(n) ? `"${nameOf(n)}"` : 'desenho'; };
+  const cards = (ids: string[]) => (ids.length === 1 ? quoted(ids[0]) : `${ids.length} cartões`);
+  const pairOf = (edgeId: string) => { const { ws, edge } = core.edgeById(edgeId); return { wsId: ws.id, pair: `${quoted(edge.a)} e ${quoted(edge.b)}` }; };
+  const updateLabel = (id: string, patch: Record<string, unknown>) => {
+    const keys = Object.keys(patch);
+    if (keys.every((k) => k === 'x' || k === 'y')) return `mover ${quoted(id)}`;
+    if (keys.every((k) => ['x', 'y', 'w', 'h'].includes(k))) return `redimensionar ${quoted(id)}`;
+    return `editar ${quoted(id)}`;
+  };
+
   const ops: Record<string, (b: Record<string, any>) => unknown> = {
+    'history.undo': (b) => history.undo(String(b.wsId)),
+    'history.redo': (b) => history.redo(String(b.wsId)),
     'ws.create': (b) => store.createWorkspace(String(b.name || 'Workspace'), String(b.dir || process.env.HOME)),
     'ws.rename': (b) => { const w = core.ws(b.wsId); w.name = store.uniqueWorkspaceName(String(b.name)); store.touch(w); return w; },
     'ws.setDir': (b) => { const w = core.ws(b.wsId); return floors.setDir(w, core.groundOf(w).name, String(b.dir)); },
@@ -237,39 +258,69 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
       else if (type === 'portal') data = { name: 'Portal', url: '', viewport: { width: 1280, height: 800 }, ...data } satisfies PortalData;
       else if (type === 'band') data = { name: 'Band', members: [], color: '#9a8cf0', ...data } satisfies BandData;
       else if (type === 'device') data = { name: 'Aparelho', platform: 'android', ...data };
-      const node = core.addNode(w, type, data, { floorId: b.floorId, x: b.x, y: b.y, w: b.w, h: b.h });
-      if (type === 'note' && typeof b.content === 'string') store.writeNote(w.id, node.id, b.content);
-      return node;
+      return history.record(w.id, type === 'drawing' ? 'desenhar' : `criar "${data.name}"`, () => {
+        const node = core.addNode(w, type, data, { floorId: b.floorId, x: b.x, y: b.y, w: b.w, h: b.h });
+        if (type === 'note' && typeof b.content === 'string') store.writeNote(w.id, node.id, b.content);
+        return node;
+      });
     },
-    'node.update': (b) => core.updateNode(core.ws(b.wsId), b.nodeId, b.patch ?? {}),
+    'node.update': (b) => {
+      const w = core.ws(b.wsId);
+      return history.record(w.id, updateLabel(b.nodeId, b.patch ?? {}), () => core.updateNode(w, b.nodeId, b.patch ?? {}), { merge: true });
+    },
     'node.updateMany': (b) => {
       const w = core.ws(b.wsId);
-      for (const it of b.items as { nodeId: string; patch: Record<string, number> }[]) {
-        const n = w.nodes.find((x) => x.id === it.nodeId);
-        if (n) Object.assign(n, it.patch);
-      }
-      store.touch(w);
-      return true;
+      const items = b.items as { nodeId: string; patch: Record<string, number> }[];
+      return history.record(w.id, `mover ${cards(items.map((it) => it.nodeId))}`, () => {
+        for (const it of items) {
+          const n = w.nodes.find((x) => x.id === it.nodeId);
+          if (n) Object.assign(n, it.patch);
+        }
+        store.touch(w);
+        return true;
+      });
     },
-    'node.remove': (b) => { const w = core.ws(b.wsId); for (const id of [].concat(b.nodeId)) core.removeNode(w, id); return true; },
+    'node.remove': (b) => {
+      const w = core.ws(b.wsId);
+      const ids = ([] as string[]).concat(b.nodeId);
+      return history.record(w.id, `apagar ${cards(ids)}`, () => { for (const id of ids) core.removeNode(w, id); return true; }, { removing: ids });
+    },
     'node.restart': (b) => { const { ws: w, node } = core.locate(b.nodeId); sessions.start(w, node); return true; },
     'node.interrupt': (b) => { sessions.get(b.nodeId)?.write('\x03'); return true; },
-    'edge.add': (b) => core.connect(core.ws(b.wsId), b.a, b.b),
-    'edge.remove': (b) => { core.disconnect(b.edgeId); return true; },
+    'edge.add': (b) => {
+      const w = core.ws(b.wsId);
+      return history.record(w.id, `ligar ${quoted(b.a)} e ${quoted(b.b)}`, () => core.connect(w, b.a, b.b, { anchorA: b.anchorA, anchorB: b.anchorB }));
+    },
+    'edge.remove': (b) => {
+      // the canvas may ask to drop a rope that already went away with its card
+      if (![...store.workspaces.values()].some((w) => w.edges.some((e) => e.id === b.edgeId))) return true;
+      const { wsId, pair } = pairOf(b.edgeId);
+      return history.record(wsId, `soltar a corda entre ${pair}`, () => { core.disconnect(b.edgeId); return true; });
+    },
+    'edge.anchor': (b) => {
+      const { wsId, pair } = pairOf(b.edgeId);
+      return history.record(wsId, `ajustar a corda entre ${pair}`, () => core.setAnchors(b.edgeId, b.anchorA, b.anchorB));
+    },
+    'edge.reconnect': (b) => {
+      const { wsId, pair } = pairOf(b.edgeId);
+      return history.record(wsId, `mudar a ponta da corda entre ${pair}`, () => core.reconnect(b.edgeId, b.end, b.nodeId, b.anchor));
+    },
     'band.create': (b) => {
       const w = core.ws(b.wsId);
       const members = (b.members as string[]).filter((m) => !core.bandOf(m));
       if (members.length < 2) throw new PalcoError('Selecione pelo menos dois terminais fora de outra band.');
       const near = w.nodes.find((n) => n.id === members[0]);
-      return core.addNode<BandData>(w, 'band', { name: b.name || 'Band', members, color: '#9a8cf0' }, { floorId: near?.floorId, near, side: 'left' });
+      return history.record(w.id, `criar a band "${b.name || 'Band'}"`, () => core.addNode<BandData>(w, 'band', { name: b.name || 'Band', members, color: '#9a8cf0' }, { floorId: near?.floorId, near, side: 'left' }));
     },
     'band.setMembers': (b) => {
       const w = core.ws(b.wsId);
       const band = w.nodes.find((n) => n.id === b.bandId && n.type === 'band');
       if (!band) throw new PalcoError('Band não encontrada');
-      (band.data as BandData).members = b.members;
-      store.touch(w);
-      return band;
+      return history.record(w.id, `mudar os membros de "${nameOf(band)}"`, () => {
+        (band.data as BandData).members = b.members;
+        store.touch(w);
+        return band;
+      });
     },
     'note.write': (b) => { store.writeNote(b.wsId, b.nodeId, String(b.content ?? '')); return true; },
     'floor.create': (b) => floors.create(core.ws(b.wsId), String(b.name), b.opts ?? {}),
@@ -377,6 +428,7 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
       }
       return results;
     },
+    ...nvidia.ops,
   };
 
   // ----------------------------------------------------------------- http
@@ -477,6 +529,7 @@ export async function startServer(opts: { port?: number } = {}): Promise<Server>
   const close = async () => {
     routines.stopAll();
     devices.stopAll();
+    nvidia.stop();
     mailbox.stop();
     store.flushAll();
     for (const s of sessions.sessions.values()) sessions.persistScrollback(s);

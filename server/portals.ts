@@ -36,10 +36,17 @@ interface Live {
   ctx: BrowserContext;
   page: Page;
   cdp?: CDPSession;
-  viewers: number;
   logs: string[];
-  casting: boolean;
+  /** Last time someone looked at it or an agent used it. */
+  used: number;
+  saved: number;
 }
+
+/** Chrome keeps two or three frames in flight, so this gives about 15 a second instead of 60: plenty to follow a page. */
+const FRAME_GAP = 150;
+const USES_REF = new Set(['click', 'hover', 'focus', 'check', 'fill', 'type', 'select', 'upload', 'scrollintoview', 'text']);
+/** A page nobody looks at or uses is closed after this; it opens again, still signed in, when needed. */
+const IDLE_MS = 5 * 60_000;
 
 /** Snapshot script runs in the page: tags interactive elements with refs the agent can target. */
 const SNAPSHOT_JS = `(() => {
@@ -71,11 +78,30 @@ export class Portals extends EventEmitter {
   private live = new Map<string, Live>();
   private opening = new Map<string, Promise<Live>>();
 
-  constructor(private core: Core) {
+  /** People looking at each portal now, counted here because they may leave before the page is open. */
+  private viewers = new Map<string, number>();
+
+  constructor(private core: Core, private idleMs = IDLE_MS) {
     super();
     core.portalHook = { close: (id) => void this.close(id) };
-    const t = setInterval(() => void this.saveAll(), 60_000);
+    const t = setInterval(() => void this.sweep(), Math.min(60_000, idleMs / 2));
     t.unref();
+  }
+
+  running() { return !!this.browser; }
+
+  private watched(id: string) { return (this.viewers.get(id) ?? 0) > 0; }
+
+  private async sweep() {
+    await this.saveAll();
+    for (const [id, l] of this.live) {
+      if (this.watched(id)) l.used = Date.now();
+      else if (Date.now() - l.used >= this.idleMs) await this.close(id);
+    }
+    if (this.live.size || this.opening.size || !this.browser) return;
+    const b = this.browser;
+    this.browser = undefined;
+    await (await b.catch(() => undefined))?.close().catch(() => {});
   }
 
   private statePath(id: string) {
@@ -84,22 +110,24 @@ export class Portals extends EventEmitter {
 
   private async getBrowser() {
     if (!this.browser) {
-      this.browser = (async () => {
+      const mine: Promise<Browser> = (async () => {
         const { chromium } = await import('playwright-core');
         const executablePath = findChrome();
         if (!executablePath) throw new PalcoError('Nenhum Chrome/Chromium encontrado. Instale o Google Chrome ou defina PALCO_CHROME.');
+        // no --disable-gpu: it saves 100 MB, but a 3D page then costs 5 cores instead of a tenth of one
         const b = await chromium.launch({ executablePath, headless: true, args: ['--disable-blink-features=AutomationControlled', '--no-first-run'] });
-        b.on('disconnected', () => { this.browser = undefined; this.live.clear(); });
+        b.on('disconnected', () => { if (this.browser === mine) { this.browser = undefined; this.live.clear(); } });
         return b;
       })();
-      this.browser.catch(() => { this.browser = undefined; });
+      this.browser = mine;
+      mine.catch(() => { if (this.browser === mine) this.browser = undefined; });
     }
     return this.browser;
   }
 
   private async open(node: PalcoNode<PortalData>): Promise<Live> {
     const cur = this.live.get(node.id);
-    if (cur) return cur;
+    if (cur) { cur.used = Date.now(); return cur; }
     const pending = this.opening.get(node.id);
     if (pending) return pending;
     const p = (async () => {
@@ -114,7 +142,7 @@ export class Portals extends EventEmitter {
         hasTouch: d.ua === 'ios' || d.ua === 'android',
       });
       const page = await ctx.newPage();
-      const live: Live = { ctx, page, viewers: 0, logs: [], casting: false };
+      const live: Live = { ctx, page, logs: [], used: Date.now(), saved: Date.now() };
       page.on('console', (m) => {
         live.logs.push(`[${m.type()}] ${m.text()}`);
         if (live.logs.length > 500) live.logs.shift();
@@ -123,6 +151,8 @@ export class Portals extends EventEmitter {
       page.on('framenavigated', (f) => {
         if (f === page.mainFrame()) this.onNavigated(node.id, page.url());
       });
+      page.on('domcontentloaded', () => void this.refresh(node.id));
+      page.on('load', () => void this.refresh(node.id));
       this.live.set(node.id, live);
       if (d.url) await page.goto(normalizeUrl(d.url), { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch((e) => live.logs.push(`[goto] ${e.message}`));
       return live;
@@ -149,14 +179,20 @@ export class Portals extends EventEmitter {
     const live = this.live.get(id);
     if (!live) return;
     this.live.delete(id);
+    await this.save(id, live);
     await live.ctx.close().catch(() => {});
   }
 
+  /** Reading cookies and storage opens a hidden page in Chrome, so it only happens after some use. */
+  private async save(id: string, l: Live) {
+    if (l.used <= l.saved && !this.watched(id)) return;
+    l.saved = Date.now();
+    fs.mkdirSync(path.dirname(this.statePath(id)), { recursive: true });
+    await l.ctx.storageState({ path: this.statePath(id) }).catch(() => {});
+  }
+
   async saveAll() {
-    for (const [id, l] of this.live) {
-      fs.mkdirSync(path.dirname(this.statePath(id)), { recursive: true });
-      await l.ctx.storageState({ path: this.statePath(id) }).catch(() => {});
-    }
+    for (const [id, l] of this.live) await this.save(id, l);
   }
 
   async shutdown() {
@@ -173,33 +209,49 @@ export class Portals extends EventEmitter {
 
   // ---- live view for the UI ---------------------------------------------
   async watch(id: string) {
+    this.viewers.set(id, (this.viewers.get(id) ?? 0) + 1);
     const live = await this.open(this.nodeOf(id));
-    live.viewers++;
-    if (!live.casting) {
-      live.casting = true;
-      live.cdp = await live.ctx.newCDPSession(live.page);
-      live.cdp.on('Page.screencastFrame', (f: { data: string; sessionId: number }) => {
-        this.emit('frame', id, f.data);
-        (live.cdp?.send as (m: string, p: unknown) => Promise<unknown>)?.call(live.cdp, 'Page.screencastAck', { sessionId: f.sessionId }).catch(() => {});
-      });
-      const vp = live.page.viewportSize() ?? { width: 1280, height: 800 };
-      await live.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: vp.width, maxHeight: vp.height, everyNthFrame: 1 });
-    }
-    // push one frame right away so a fresh viewer is never blank
-    const shot = await live.page.screenshot({ type: 'jpeg', quality: 70 }).catch(() => undefined);
-    if (shot) this.emit('frame', id, shot.toString('base64'));
+    await this.cast(id, live);
   }
 
   async unwatch(id: string) {
+    const left = (this.viewers.get(id) ?? 0) - 1;
+    if (left > 0) { this.viewers.set(id, left); return; }
+    this.viewers.delete(id);
     const live = this.live.get(id);
-    if (!live) return;
-    live.viewers = Math.max(0, live.viewers - 1);
-    if (live.viewers === 0 && live.cdp) {
-      await live.cdp.send('Page.stopScreencast').catch(() => {});
-      await live.cdp.detach().catch(() => {});
-      live.cdp = undefined;
-      live.casting = false;
-    }
+    const cdp = live?.cdp;
+    if (!live || !cdp) return;
+    live.used = Date.now();
+    live.cdp = undefined;
+    await cdp.detach().catch(() => {}); // ends its screencast too
+  }
+
+  /** Going to another site can swap the renderer, and Chrome's screencast stays behind with the old one. */
+  private async refresh(id: string) {
+    const live = this.live.get(id);
+    if (live?.cdp) await this.cast(id, live);
+  }
+
+  /** Starts sending the page, from scratch every time. */
+  private async cast(id: string, live: Live) {
+    if (!this.watched(id)) return;
+    // one picture right away, so a fresh viewer is never blank; before the screencast, which it would interrupt
+    const shot = await live.page.screenshot({ type: 'jpeg', quality: 70 }).catch(() => undefined);
+    if (!this.watched(id)) return;
+    if (shot) this.emit('frame', id, shot.toString('base64'));
+    const cdp = await live.ctx.newCDPSession(live.page);
+    const old = live.cdp; // read only now: another cast may have finished during the wait
+    live.cdp = cdp;
+    await old?.detach().catch(() => {});
+    cdp.on('Page.screencastFrame', (f: { data: string; sessionId: number }) => {
+      if (live.cdp !== cdp) return;
+      this.emit('frame', id, f.data);
+      // Chrome only draws the next frame after this answer: waiting is what keeps the Mac cool
+      setTimeout(() => { void cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {}); }, FRAME_GAP);
+    });
+    const vp = live.page.viewportSize() ?? { width: 1280, height: 800 };
+    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: vp.width, maxHeight: vp.height, everyNthFrame: 1 }).catch(() => {});
+    if (!this.watched(id) && live.cdp === cdp) { live.cdp = undefined; await cdp.detach().catch(() => {}); }
   }
 
   async input(id: string, ev: { kind: string; x?: number; y?: number; button?: 'left' | 'right' | 'middle'; dx?: number; dy?: number; key?: string; text?: string; url?: string; mods?: string[] }) {
@@ -229,10 +281,7 @@ export class Portals extends EventEmitter {
     const live = this.live.get(id);
     if (live) {
       await live.page.setViewportSize(node.data.viewport);
-      if (live.cdp) {
-        await live.cdp.send('Page.stopScreencast').catch(() => {});
-        await live.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: width, maxHeight: height, everyNthFrame: 1 }).catch(() => {});
-      }
+      await this.refresh(id);
     }
   }
 
@@ -245,6 +294,8 @@ export class Portals extends EventEmitter {
       if (!r || !/^@?e\d+$/.test(r)) throw new PalcoError(`Referência inválida "${r ?? ''}". Rode \`palco portal snapshot\` e use @eN.`);
       return page.locator(`[data-palco-ref="${r.replace('@', '')}"]`).first();
     };
+    // a snapshot goes stale when the page changes: say so now, not after a 10 s wait
+    if (USES_REF.has(sub) && args[0] && !(await ref(args[0]).count())) throw new PalcoError(`${args[0]} não está mais na página. Rode \`palco portal snapshot\` de novo.`);
     const settle = () => page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
     switch (sub) {
       case 'info':

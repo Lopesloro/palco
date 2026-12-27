@@ -1,18 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, Cable, Check, ChevronRight, MessageSquare, Reply, StickyNote, TriangleAlert, UserPlus, X, type LucideIcon } from 'lucide-react';
 import { op } from './api';
+import { Inspector } from './Inspector';
 import { setState, toast, useStore, type Activity } from './store';
 import type { Workspace } from './types';
 
-const KIND: Record<Activity['kind'], { icon: string; verb: string }> = {
-  user: { icon: '›', verb: 'para' },
-  ask: { icon: '→', verb: 'pergunta a' },
-  reply: { icon: '↩', verb: 'responde a' },
-  done: { icon: '✓', verb: 'terminou para' },
-  say: { icon: '💬', verb: 'diz a' },
-  note: { icon: '📝', verb: '→' },
-  recruit: { icon: '＋', verb: 'recrutou' },
-  connect: { icon: '⟷', verb: 'ligou a' },
-  blocked: { icon: '⚠', verb: 'não enviou a' },
+const KIND: Record<Activity['kind'], { icon: LucideIcon; verb: string }> = {
+  user: { icon: ChevronRight, verb: 'para' },
+  ask: { icon: ArrowRight, verb: 'pergunta a' },
+  reply: { icon: Reply, verb: 'responde a' },
+  done: { icon: Check, verb: 'terminou para' },
+  say: { icon: MessageSquare, verb: 'diz a' },
+  note: { icon: StickyNote, verb: 'para' },
+  recruit: { icon: UserPlus, verb: 'recrutou' },
+  connect: { icon: Cable, verb: 'ligou a' },
+  blocked: { icon: TriangleAlert, verb: 'não enviou a' },
 };
 
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -25,7 +27,7 @@ function ActivityItem({ a }: { a: Activity }) {
   return (
     <li className={`act act-${a.kind}`}>
       <div className="act-head">
-        <span className="act-icon">{k.icon}</span>
+        <span className="act-icon"><k.icon size={13} /></span>
         <button className="link" onClick={() => focus(a.fromId)}>{a.from ?? '—'}</button>
         <span className="muted">{k.verb}</span>
         <button className="link" onClick={() => focus(a.toId)}>{a.to ?? '—'}</button>
@@ -44,7 +46,9 @@ function ActivityItem({ a }: { a: Activity }) {
 function ActivityList({ ws }: { ws: Workspace }) {
   const all = useStore((s) => s.activity);
   const [filter, setFilter] = useState<'all' | 'talk'>('all');
-  const list = useMemo(() => all.filter((a) => (!a.wsId || a.wsId === ws.id) && (filter === 'all' || ['ask', 'reply', 'done', 'say', 'user', 'blocked'].includes(a.kind))), [all, ws.id, filter]);
+  const [who, setWho] = useState<string>();
+  const people = useMemo(() => [...new Set(all.filter((a) => a.wsId === ws.id).flatMap((a) => [a.from, a.to]).filter((x): x is string => !!x && x !== 'Você'))].slice(-8), [all, ws.id]);
+  const list = useMemo(() => all.filter((a) => (!a.wsId || a.wsId === ws.id) && (!who || a.from === who || a.to === who) && (filter === 'all' || ['ask', 'reply', 'done', 'say', 'user', 'blocked'].includes(a.kind))), [all, ws.id, filter, who]);
   const end = useRef<HTMLDivElement>(null);
   const [stick, setStick] = useState(true);
   useEffect(() => { if (stick) end.current?.scrollIntoView({ block: 'end' }); }, [list.length, stick]);
@@ -54,6 +58,7 @@ function ActivityList({ ws }: { ws: Workspace }) {
         <button className={filter === 'all' ? 'on' : ''} onClick={() => setFilter('all')}>Tudo</button>
         <button className={filter === 'talk' ? 'on' : ''} onClick={() => setFilter('talk')}>Só conversas</button>
       </div>
+      {people.length > 1 && <div className="filters">{people.map((p) => <button key={p} className={`chip ${who === p ? 'on' : ''}`} onClick={() => setWho(who === p ? undefined : p)}>{p}</button>)}</div>}
       <div className="side-scroll" onScroll={(e) => { const el = e.currentTarget; setStick(el.scrollHeight - el.scrollTop - el.clientHeight < 40); }}>
         {list.length === 0 ? (
           <div className="side-empty">
@@ -91,7 +96,7 @@ function OmbroList({ ws }: { ws: Workspace }) {
               <button className="link" onClick={() => setState({ focusNode: { id: e.nodeId, at: Date.now() } })}>{e.name}</button>
               <span className="spacer" />
               <span className="muted small">{time(e.ts)}</span>
-              <button className="ghost tiny" title="Dispensar" onClick={() => { void op('ombro.dismiss', { id: e.id }); setState((s) => ({ ombro: s.ombro.filter((x) => x.id !== e.id) })); }}>✕</button>
+              <button className="ghost tiny" title="Dispensar" onClick={() => { void op('ombro.dismiss', { id: e.id }); setState((s) => ({ ombro: s.ombro.filter((x) => x.id !== e.id) })); }}><X size={12} /></button>
             </div>
             <div className="ombro-text">{e.text}</div>
           </li>
@@ -104,17 +109,15 @@ function OmbroList({ ws }: { ws: Workspace }) {
 export function SidePanel({ ws }: { ws: Workspace }) {
   const side = useStore((s) => s.side);
   if (!side) return null;
+  const title = { activity: 'Atividade', card: 'Cartão', ombro: 'Ombro' }[side];
   return (
     <aside className="sidepanel">
       <header>
-        <div className="seg big">
-          <button className={side === 'activity' ? 'on' : ''} onClick={() => setState({ side: 'activity' })}>Atividade</button>
-          <button className={side === 'ombro' ? 'on' : ''} onClick={() => setState({ side: 'ombro' })}>Ombro</button>
-        </div>
+        <h3>{title}</h3>
         <span className="spacer" />
-        <button className="ghost" title="Fechar painel" onClick={() => setState({ side: undefined })}>✕</button>
+        <button className="icon-btn" title="Fechar painel" aria-label="Fechar painel" onClick={() => setState({ side: undefined })}><X size={16} /></button>
       </header>
-      {side === 'activity' ? <ActivityList ws={ws} /> : <OmbroList ws={ws} />}
+      {side === 'activity' ? <ActivityList ws={ws} /> : side === 'card' ? <Inspector ws={ws} /> : <OmbroList ws={ws} />}
     </aside>
   );
 }

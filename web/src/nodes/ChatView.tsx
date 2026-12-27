@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Image, Paperclip, X } from 'lucide-react';
 import { fileUrl, op, upload } from '../api';
 import { setState, toast, useStore } from '../store';
 import { Markdown } from '../ui';
@@ -53,11 +54,11 @@ export function ChatView({ id, name }: { id: string; name: string }) {
             <Markdown src={e.text} />
             {e.attachments?.map((a) => (/\.(png|jpe?g|gif|webp)$/i.test(a)
               ? <img key={a} className="attach-img" src={fileUrl(a)} alt={a} draggable />
-              : <a key={a} className="attach" href={fileUrl(a)} target="_blank" rel="noreferrer">📎 {a.split('/').pop()}</a>))}
+              : <a key={a} className="attach" href={fileUrl(a)} target="_blank" rel="noreferrer"><Paperclip size={12} /> {a.split('/').pop()}</a>))}
           </div>
         ))}
       </div>
-      {files.length > 0 && <div className="chips">{files.map((f, i) => <span className="chip" key={i}>🖼 {f.split('/').pop()} <b onClick={() => setFiles(files.filter((_, j) => j !== i))}>×</b></span>)}</div>}
+      {files.length > 0 && <div className="chips">{files.map((f, i) => <span className="chip" key={i}><Image size={12} /> {f.split('/').pop()} <b onClick={() => setFiles(files.filter((_, j) => j !== i))}><X size={11} /></b></span>)}</div>}
       <div className="chat-input">
         <textarea
           value={text}

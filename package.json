@@ -1,6 +1,6 @@
 {
   "name": "palco",
-  "version": "0.2.0",
+  "version": "2.0.0",
   "description": "Local spatial workspace for AI coding agents: terminals, notes and browser portals on an infinite canvas.",
   "license": "MIT",
   "type": "module",
@@ -30,6 +30,7 @@
     "ws": "^8.23.0"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "^6.0.0",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -39,6 +40,7 @@
     "@xterm/xterm": "^6.0.0",
     "@xyflow/react": "^13.0.3",
     "dompurify": "^3.5.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tsx": "^4.23.15",

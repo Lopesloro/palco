@@ -4,9 +4,9 @@ import { EventEmitter } from 'node:events';
 import { PALCO_HOME } from './paths.js';
 import { execFile } from 'node:child_process';
 import { Store, uid, now, randomColor } from './store.js';
-import { SessionManager, typePrompt, decodeRaw, extractReply, attentionReason, type Session } from './sessions.js';
+import { SessionManager, typePrompt, decodeRaw, extractReply, attentionReason, stillWorking, type Session } from './sessions.js';
 import type {
-  BandData, Edge, NodeType, NoteData, PalcoNode, PortalData, Preset, TerminalData, Workspace,
+  Anchor, BandData, Edge, NodeType, NoteData, PalcoNode, PortalData, Preset, TerminalData, Workspace,
 } from './types.js';
 
 export class PalcoError extends Error {
@@ -24,6 +24,20 @@ const SIZE: Record<NodeType, [number, number]> = {
   device: [380, 760],
 };
 
+export interface AskOpts {
+  raw?: boolean;
+  timeoutMs?: number;
+  fromUser?: boolean;
+  /** Typed before the message but left out of the logs (the role of an agent that just started). */
+  preface?: string;
+  /** Shown before the message in the activity log only. */
+  tag?: string;
+  /** Do not ask for an ask-back: the caller is a shell, which would run the answer as a command. */
+  noAskBack?: boolean;
+  /** Nobody is waiting: an ask-back must arrive as a new message instead of resolving this one. */
+  detached?: boolean;
+}
+
 interface Waiter {
   from: string;
   to: string;
@@ -35,7 +49,12 @@ export interface Reach {
   bands: PalcoNode<BandData>[];
   notes: { node: PalcoNode<NoteData>; depth: number }[];
   portals: PalcoNode<PortalData>[];
+  /** Cards with no rope to the caller, reachable only because one of the two is the floor's maestro. */
+  viaMaestro: Set<string>;
 }
+
+/** The orchestrator of its floor. A shell never is: it does not think, it runs whatever is typed. */
+export const isMaestro = (n: PalcoNode) => n.type === 'terminal' && !!(n.data as TerminalData).maestro && (n.data as TerminalData).agentType !== 'shell';
 
 export const nameOf = (n: PalcoNode) => String((n.data as { name?: string }).name ?? '');
 
@@ -164,7 +183,10 @@ export class Core extends EventEmitter {
     return undefined;
   }
 
-  /** Everything a terminal can address: direct ropes, its band, ropes of its band, chained notes. */
+  /**
+   * Everything a terminal can address: direct ropes, its band, ropes of its band, chained notes.
+   * A maestro also reaches its whole floor, and the floor reaches it back, except shells: those need a rope.
+   */
   reach(callerId: string): Reach {
     const agents = new Map<string, PalcoNode<TerminalData>>();
     const bands = new Map<string, PalcoNode<BandData>>();
@@ -210,7 +232,22 @@ export class Core extends EventEmitter {
         if (nn?.type === 'note' && !notes.has(nb)) noteQueue.push({ id: nb, depth: depth + 1 });
       }
     }
-    return { agents: [...agents.values()], bands: [...bands.values()], notes: [...notes.values()], portals: [...portals.values()] };
+    const viaMaestro = new Set<string>();
+    const add = <T>(map: Map<string, T>, id: string, value: T) => { if (!map.has(id)) { map.set(id, value); viaMaestro.add(id); } };
+    const me = this.store.findWorkspaceOfNode(callerId);
+    if (me?.node.type === 'terminal' && (me.node.data as TerminalData).agentType !== 'shell') {
+      const conducting = isMaestro(me.node);
+      for (const n of me.ws.nodes) {
+        if (n.floorId !== me.node.floorId || n.id === callerId) continue;
+        if (n.type === 'terminal') {
+          if ((conducting && (n.data as TerminalData).agentType !== 'shell') || isMaestro(n)) add(agents, n.id, n as PalcoNode<TerminalData>);
+        } else if (!conducting) continue;
+        else if (n.type === 'band') add(bands, n.id, n as PalcoNode<BandData>);
+        else if (n.type === 'portal') add(portals, n.id, n as PalcoNode<PortalData>);
+        else if (n.type === 'note') add(notes, n.id, { node: n as PalcoNode<NoteData>, depth: 0 });
+      }
+    }
+    return { agents: [...agents.values()], bands: [...bands.values()], notes: [...notes.values()], portals: [...portals.values()], viaMaestro };
   }
 
   canReach(callerId: string | undefined, targetId: string) {
@@ -261,7 +298,7 @@ export class Core extends EventEmitter {
     return node;
   }
 
-  newTerminalData(ws: Workspace, opts: { name?: string; preset?: Preset; command?: string; cwd?: string; floorId?: string; roleId?: string; color?: string; icon?: string }): TerminalData {
+  newTerminalData(ws: Workspace, opts: { name?: string; preset?: Preset; command?: string; cwd?: string; floorId?: string; roleId?: string | null; color?: string; icon?: string }): TerminalData {
     const preset = opts.preset;
     const floor = ws.floors.find((f) => f.id === opts.floorId) ?? this.groundOf(ws);
     return {
@@ -270,7 +307,8 @@ export class Core extends EventEmitter {
       cwd: opts.cwd || floor.dir || ws.dir,
       agentType: opts.command !== undefined && !preset ? guessAgentType(opts.command) : preset?.agentType ?? 'shell',
       presetId: preset?.id,
-      roleId: opts.roleId,
+      // null means "no role", even when the preset brings one
+      roleId: opts.roleId === undefined ? preset?.roleId : opts.roleId ?? undefined,
       color: opts.color || preset?.color || randomColor(),
       icon: opts.icon,
       chat: preset?.chat ?? false,
@@ -314,7 +352,8 @@ export class Core extends EventEmitter {
     this.store.touch(ws);
   }
 
-  connect(ws: Workspace, a: string, b: string, opts: { quiet?: boolean } = {}): Edge {
+  /** The rules for which two cards may share a rope. */
+  checkPair(a: string, b: string) {
     if (a === b) throw new PalcoError('Não dá para conectar um nó a ele mesmo.');
     const na = this.nodeById(a), nb = this.nodeById(b);
     if (!na || !nb) throw new PalcoError('Nó não encontrado');
@@ -326,11 +365,57 @@ export class Core extends EventEmitter {
     if (!sameFloor && !(na.type === 'terminal' && nb.type === 'terminal') && !(types.has('band') && types.has('terminal'))) {
       throw new PalcoError('Cordas de notas e portais ficam no mesmo andar; só agentes se ligam entre andares.');
     }
+    return { na, nb };
+  }
+
+  connect(ws: Workspace, a: string, b: string, opts: { quiet?: boolean; anchorA?: unknown; anchorB?: unknown } = {}): Edge {
+    const { na, nb } = this.checkPair(a, b);
+    const anchorA = cleanAnchor(opts.anchorA), anchorB = cleanAnchor(opts.anchorB);
     const existing = this.findEdge(a, b);
-    if (existing) return existing;
-    const edge: Edge = { id: uid(), a, b, createdAt: now() };
+    if (existing) {
+      if (!anchorA && !anchorB) return existing;
+      return existing.a === a ? this.setAnchors(existing.id, anchorA, anchorB) : this.setAnchors(existing.id, anchorB, anchorA);
+    }
+    const edge: Edge = { id: uid(), a, b, ...(anchorA && { anchorA }), ...(anchorB && { anchorB }), createdAt: now() };
     ws.edges.push(edge);
     if (!opts.quiet) this.log({ kind: 'connect', from: nameOf(na), fromId: a, to: nameOf(nb), toId: b, wsId: ws.id, text: `corda entre ${nameOf(na)} e ${nameOf(nb)}` });
+    this.store.touch(ws);
+    return edge;
+  }
+
+  /** A rope and the workspace that holds it. */
+  edgeById(edgeId: string) {
+    for (const ws of this.store.workspaces.values()) {
+      const edge = ws.edges.find((e) => e.id === edgeId);
+      if (edge) return { ws, edge };
+    }
+    throw new PalcoError('Corda não encontrada');
+  }
+
+  /** null lets that end float again; anything that is not a valid anchor leaves it as it was. */
+  setAnchors(edgeId: string, anchorA?: unknown, anchorB?: unknown): Edge {
+    const { ws, edge } = this.edgeById(edgeId);
+    for (const [key, value] of [['anchorA', anchorA], ['anchorB', anchorB]] as const) {
+      const anchor = cleanAnchor(value);
+      if (value === null) delete edge[key];
+      else if (anchor) edge[key] = anchor;
+    }
+    this.store.touch(ws);
+    return edge;
+  }
+
+  /** Moves one end of a rope to another card. */
+  reconnect(edgeId: string, end: 'a' | 'b', nodeId: string, anchor?: unknown): Edge {
+    if (end !== 'a' && end !== 'b') throw new PalcoError('Diga qual ponta da corda mover: a ou b.');
+    const { ws, edge } = this.edgeById(edgeId);
+    const other = end === 'a' ? edge.b : edge.a;
+    this.checkPair(nodeId, other);
+    if (this.findEdge(nodeId, other)) throw new PalcoError('Já existe uma corda entre esses dois cartões.');
+    const key = end === 'a' ? 'anchorA' : 'anchorB';
+    edge[end] = nodeId;
+    delete edge[key];
+    const tied = cleanAnchor(anchor);
+    if (tied) edge[key] = tied;
     this.store.touch(ws);
     return edge;
   }
@@ -377,7 +462,7 @@ export class Core extends EventEmitter {
         const t = Date.now();
         const quiet = t - s.lastOutputAt >= this.sessions.idleMs;
         const sawOutputSince = s.outputSeq > seqBefore;
-        if ((quiet && (sawOutputSince || !minQuietAfterStart) && t - started > 800) || s.exited) {
+        if ((quiet && (sawOutputSince || !minQuietAfterStart) && t - started > 800 && !stillWorking(s.screen())) || s.exited) {
           clearInterval(iv);
           resolve('idle');
         } else if (t - started > timeoutMs) {
@@ -392,8 +477,12 @@ export class Core extends EventEmitter {
    * Send a prompt to an agent and wait for it to finish (output goes quiet) or for it to
    * answer back with `palco ask "<caller>" ...`, whichever comes first.
    */
-  async ask(callerId: string | undefined, targetName: string, text: string, opts: { raw?: boolean; timeoutMs?: number; fromUser?: boolean } = {}): Promise<string> {
-    const { ws, node } = this.reachable(callerId, targetName, ['terminal', 'band']);
+  async ask(callerId: string | undefined, targetName: string, text: string, opts: AskOpts = {}): Promise<string> {
+    return this.askNode(callerId, this.reachable(callerId, targetName, ['terminal', 'band']), text, opts);
+  }
+
+  /** `ask` for a card already resolved and known to be reachable. */
+  async askNode(callerId: string | undefined, { ws, node }: { ws: Workspace; node: PalcoNode }, text: string, opts: AskOpts = {}): Promise<string> {
     if (node.type === 'band') throw new PalcoError('Para falar com uma band, pergunte a um membro dela.');
     const timeoutMs = opts.timeoutMs ?? 10 * 60_000;
 
@@ -429,12 +518,12 @@ export class Core extends EventEmitter {
     const caller = callerId ? this.nodeById(callerId) : undefined;
     const isShell = (node.data as TerminalData).agentType === 'shell';
     const header = caller && !isShell
-      ? `[Palco] Mensagem de "${this.displayName(caller, ws)}". Se for uma tarefa, ao terminar responda com: palco ask "${this.displayName(caller, ws)}" "<resultado>"\n\n`
+      ? `[Palco] Mensagem de "${this.displayName(caller, ws)}".${opts.noAskBack ? '' : ` Se for uma tarefa, ao terminar responda com: palco ask "${this.displayName(caller, ws)}" "<resultado>"`}\n\n`
       : '';
     this.logChat(node.id, caller ? 'peer' : 'user', text, caller ? nameOf(caller) : undefined);
-    this.log({ kind: caller ? 'ask' : 'user', from: caller ? nameOf(caller) : 'Você', fromId: caller?.id, to: nameOf(node), toId: node.id, text });
+    this.log({ kind: caller ? 'ask' : 'user', from: caller ? nameOf(caller) : 'Você', fromId: caller?.id, to: nameOf(node), toId: node.id, text: (opts.tag ?? '') + text });
     const seqBefore = s.outputSeq;
-    typePrompt(s, header + text, !isShell);
+    typePrompt(s, (opts.preface ?? '') + header + text, !isShell);
 
     return new Promise<string>((resolve) => {
       let done = false;
@@ -445,7 +534,7 @@ export class Core extends EventEmitter {
         resolve(out);
       };
       const waiter: Waiter = { from: callerId ?? '__user__', to: node.id, resolve: finish };
-      if (callerId) this.waiters.push(waiter);
+      if (callerId && !opts.detached) this.waiters.push(waiter);
       this.waitIdle(s, timeoutMs, true, seqBefore).then((r) => {
         if (done) return;
         if (r === 'timeout') {
@@ -459,6 +548,25 @@ export class Core extends EventEmitter {
         }
       });
     });
+  }
+
+  /**
+   * Waits for a new agent to be up and quiet. Rejects, with nothing typed, when it stops on a prompt for
+   * the human (code 3), when its command never opened (code 127), or when it takes too long.
+   */
+  async waitReady(s: Session, name: string, timeoutMs = 90_000) {
+    const end = Date.now() + timeoutMs;
+    let shellSince = 0;
+    while (Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (s.status === 'attention') throw waitingForHuman(name, s);
+      // a blank screen also counts as idle, and so does the shell before the agent opens
+      if (!s.exited && (s.status !== 'idle' || !s.screen().trim())) continue;
+      if (!s.exited && !s.atShell) return;
+      shellSince ||= Date.now();
+      if (s.exited || Date.now() - shellSince > 6000) throw new PalcoError(`${name} não abriu; nada foi enviado. O terminal mostrou:\n${s.tail(12)}`, 127);
+    }
+    throw new PalcoError(`${name} não ficou pronto a tempo; nada foi enviado. Veja o terminal dele e repita o comando.`);
   }
 
   /** Why a terminal must not be typed into right now (a prompt only the human may answer). */
@@ -507,6 +615,16 @@ export class Core extends EventEmitter {
   }
 }
 
+/** A new agent that stopped on a prompt before getting its first task. */
+export const waitingForHuman = (name: string, s: Session) =>
+  new PalcoError(`${name} está parado esperando o usuário (${s.attention}). Nada foi enviado. O usuário foi avisado; depois que ele responder no terminal, repita o comando.`, 3);
+
+function cleanAnchor(value: unknown): Anchor | undefined {
+  const { side, at } = (value ?? {}) as Partial<Anchor>;
+  if (!side || !['t', 'r', 'b', 'l'].includes(side) || typeof at !== 'number' || !Number.isFinite(at)) return undefined;
+  return { side, at: Math.min(1, Math.max(0, at)) };
+}
+
 export function guessAgentType(command: string): TerminalData['agentType'] {
   const prog = command.trim().split(/\s+/).find((t) => !t.includes('='))?.split('/').pop() ?? '';
   if (!prog) return 'shell';
@@ -514,5 +632,6 @@ export function guessAgentType(command: string): TerminalData['agentType'] {
   if (prog === 'codex') return 'codex';
   if (prog === 'opencode') return 'opencode';
   if (prog === 'gemini') return 'gemini';
+  if (prog === 'muse') return 'muse';
   return 'custom';
 }

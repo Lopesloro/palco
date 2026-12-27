@@ -1,10 +1,19 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Handle, NodeResizer, Position, useReactFlow, type NodeProps } from '@xyflow/react';
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { NodeResizer, useReactFlow, type NodeProps } from '@xyflow/react';
+import {
+  ArrowLeft, ArrowRight, Circle, CircleStop, Crown, Eye, Globe, Lock, LockOpen, Maximize2, Pencil, Plus, RotateCw, ScanEye, Send, SlidersHorizontal,
+  Smartphone, StickyNote, Triangle, Users, X,
+} from 'lucide-react';
 import { cli, onMessage, op, send } from '../api';
-import { getState, setState, toast, useStore } from '../store';
+import { canvas, err, focusCard, nameOf, needsConfirm, undoToast } from '../actions';
+import { getState, pairKey, setState, toast, useStore } from '../store';
+import { iconOf, AGENT_ICON, Tile } from '../icons';
+import { pullRope } from '../Ropes';
+import { noteColor } from '../theme';
 import { Icon, Markdown, StatusDot, STATUS_LABEL, dialog, useDebounced } from '../ui';
 import { XTerm } from './XTerm';
 import { ChatView } from './ChatView';
+import { Assistant } from '../Assistant';
 import type { BandData, DeviceData, DrawingData, NoteData, PalcoNode, PortalData, TerminalData } from '../types';
 
 export interface NodeDataIn<T = unknown> {
@@ -13,135 +22,141 @@ export interface NodeDataIn<T = unknown> {
   [k: string]: unknown;
 }
 
-const NOTE_COLORS: Record<string, string> = {
-  yellow: '#f5d76e', blue: '#8ec5ff', green: '#9be3b0', pink: '#f7a8c9', purple: '#c9b3ff', orange: '#ffbf80', gray: '#c9ccd1',
-};
-export const noteColor = (c: string) => NOTE_COLORS[c] ?? c;
+/** The strip around the card where ropes are pulled from: any point, on any side. */
+const RopeZone = memo(function RopeZone({ id }: { id: string }) {
+  const follow = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const flat = r.width > r.height;
+    e.currentTarget.style.setProperty('--p', `${(flat ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height) * 100}%`);
+  };
+  return (
+    <div className="rope-zone nodrag nopan">
+      {(['t', 'r', 'b', 'l'] as const).map((side) => (
+        <div key={side} className={`strip ${side}`} title="Puxe uma corda daqui" onPointerMove={follow} onPointerLeave={(e) => e.currentTarget.style.removeProperty('--p')} onPointerDown={(e) => pullRope.current?.(id, e)}><i /></div>
+      ))}
+    </div>
+  );
+});
 
-function Ports() {
+const saveSize = (wsId: string, id: string) => (_: unknown, p: { x: number; y: number; width: number; height: number }) => {
+  op('node.update', { wsId, nodeId: id, patch: { x: Math.round(p.x), y: Math.round(p.y), w: Math.round(p.width), h: Math.round(p.height) } }).catch(err);
+};
+
+function Frame({ id, wsId, selected, className, style, min, ratio, children }: {
+  id: string; wsId: string; selected?: boolean; className: string; style?: CSSProperties; min: [number, number]; ratio?: boolean; children: ReactNode;
+}) {
   return (
     <>
-      <Handle type="source" position={Position.Left} id="l" className="port" />
-      <Handle type="source" position={Position.Right} id="r" className="port" />
+      <RopeZone id={id} />
+      <NodeResizer isVisible={selected} minWidth={min[0]} minHeight={min[1]} keepAspectRatio={ratio} onResizeEnd={saveSize(wsId, id)} />
+      <div className={`card ${className} ${selected ? 'sel' : ''}`} style={style}>{children}</div>
     </>
   );
 }
 
-/** Names of the cards wired to this one (ropes and band mates), for the "ligado a" line. */
-function useLinks(wsId: string, nodeId: string) {
-  const ws = useStore((s) => s.workspaces.find((w) => w.id === wsId));
-  return useMemo(() => {
-    if (!ws) return [] as PalcoNode[];
-    const ids = new Set<string>();
-    for (const e of ws.edges) { if (e.a === nodeId) ids.add(e.b); if (e.b === nodeId) ids.add(e.a); }
-    for (const b of ws.nodes.filter((n) => n.type === 'band')) {
-      const m = (b.data as BandData).members;
-      if (m.includes(nodeId)) m.forEach((x) => x !== nodeId && ids.add(x));
-    }
-    return ws.nodes.filter((n) => ids.has(n.id));
-  }, [ws, nodeId]);
+const expandOnDouble = (id: string) => (e: React.MouseEvent) => {
+  if (!(e.target as HTMLElement).closest('button,input,select,.title')) canvas.current?.expand(id);
+};
+
+/** Double click to rename in place; Enter saves, Esc gives up. */
+function Title({ wsId, node }: { wsId: string; node: PalcoNode<{ name: string }> }) {
+  const [draft, setDraft] = useState<string>();
+  if (draft === undefined) return <b className="title" title="Duplo clique para renomear" onDoubleClick={() => setDraft(node.data.name)}>{node.data.name}</b>;
+  const done = (save: boolean) => {
+    setDraft(undefined);
+    const name = draft.trim();
+    if (save && name && name !== node.data.name) void update(wsId, node.id, { name });
+  };
+  return (
+    <input className="title-edit nodrag" autoFocus value={draft} onFocus={(e) => e.target.select()} onChange={(e) => setDraft(e.target.value)} onBlur={() => done(true)}
+      onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); }} />
+  );
 }
 
+/** Ids of the cards wired to this one (ropes and band mates). A string, so it only changes when the links do. */
+const linkIds = (wsId: string, nodeId: string) => {
+  const ws = getState().workspaces.find((w) => w.id === wsId);
+  if (!ws) return '';
+  const ids = new Set<string>();
+  for (const e of ws.edges) { if (e.a === nodeId) ids.add(e.b); if (e.b === nodeId) ids.add(e.a); }
+  for (const b of ws.nodes) if (b.type === 'band') {
+    const m = (b.data as BandData).members;
+    if (m.includes(nodeId)) m.forEach((x) => x !== nodeId && ids.add(x));
+  }
+  return ws.nodes.filter((n) => ids.has(n.id)).map((n) => `${n.id}:${nameOf(n)}`).join('\n');
+};
+
 function LinksBar({ wsId, nodeId, empty }: { wsId: string; nodeId: string; empty: string }) {
-  const links = useLinks(wsId, nodeId);
-  const pulses = useStore((s) => s.pulses);
+  const key = useStore(() => linkIds(wsId, nodeId));
+  const hot = useStore((s) => Object.keys(s.pulses).filter((k) => k.includes(nodeId)).join(' '));
+  const links = useMemo(() => {
+    const ids = key.split('\n').map((l) => l.split(':')[0]);
+    return getState().workspaces.find((w) => w.id === wsId)?.nodes.filter((n) => ids.includes(n.id)) ?? [];
+  }, [key, wsId]);
+  if (!links.length) return <div className="links"><span className="muted">{empty}</span></div>;
   return (
-    <div className="links" title="Cartões ligados por corda. Arraste de uma bolinha lateral até outro cartão para ligar.">
-      {links.length === 0 ? <span className="muted">{empty}</span> : (
-        <>
-          <span className="muted">ligado a</span>
-          {links.map((l) => {
-            const hot = Object.entries(pulses).some(([k, t]) => k.includes(l.id) && k.includes(nodeId) && Date.now() - t < 2500);
-            return (
-              <button key={l.id} className={`chip ${hot ? 'hot' : ''}`} onClick={() => setState({ focusNode: { id: l.id, at: Date.now() } })}>
-                {l.type === 'note' ? '📝' : l.type === 'portal' ? '🌐' : l.type === 'device' ? '📱' : '✦'} {(l.data as { name: string }).name}
-              </button>
-            );
-          })}
-        </>
-      )}
+    <div className="links">
+      {links.map((l) => {
+        const I = iconOf(l);
+        return (
+          <button key={l.id} className={`chip ${hot.includes(pairKey(l.id, nodeId)) ? 'hot' : ''}`} title={`Ir até ${nameOf(l)}`} onClick={() => focusCard(l.id)}>
+            <I size={12} /> {nameOf(l)}
+          </button>
+        );
+      })}
     </div>
   );
 }
 
-const update = (wsId: string, nodeId: string, data: Record<string, unknown>) =>
-  op('node.update', { wsId, nodeId, patch: { data } }).catch((e) => toast((e as Error).message));
+const update = (wsId: string, nodeId: string, data: Record<string, unknown>) => op('node.update', { wsId, nodeId, patch: { data } }).catch(err);
 
-async function rename(wsId: string, node: PalcoNode<{ name: string }>) {
-  const r = await dialog('Renomear', [{ key: 'name', label: 'Nome', value: node.data.name }]);
-  if (r?.name?.trim()) await update(wsId, node.id, { name: r.name.trim() });
+/** Everything comes back with undo, so only a running agent asks first. */
+async function remove(wsId: string, node: PalcoNode) {
+  if (needsConfirm(node) && !await dialog(`Remover ${nameOf(node)}? O processo é encerrado e a conversa dele termina.`, [], { submit: 'Remover', danger: true })) return;
+  await op('node.remove', { wsId, nodeId: node.id }).then(() => undoToast(wsId, `${nameOf(node)} removido.`), err);
 }
 
-async function remove(wsId: string, node: PalcoNode, what: string) {
-  const r = await dialog(`Remover ${what} "${(node.data as { name?: string }).name ?? ''}"?`, [], { submit: 'Remover', danger: true });
-  if (r) await op('node.remove', { wsId, nodeId: node.id });
-}
-
-const resizeEnd = (wsId: string, id: string) => (_: unknown, p: { x: number; y: number; width: number; height: number }) =>
-  op('node.update', { wsId, nodeId: id, patch: { x: Math.round(p.x), y: Math.round(p.y), w: Math.round(p.width), h: Math.round(p.height) } });
+const ExpandButton = ({ id }: { id: string }) => <Icon title="Encher a tela (F). Esc volta" onClick={() => canvas.current?.expand(id)}><Maximize2 size={14} /></Icon>;
+const RemoveButton = ({ wsId, node }: { wsId: string; node: PalcoNode }) => <Icon title="Remover" onClick={() => void remove(wsId, node)}><X size={15} /></Icon>;
 
 // ------------------------------------------------------------------ terminal
 export const TerminalNode = memo(({ data, selected }: NodeProps) => {
   const { node, wsId } = data as NodeDataIn<TerminalData>;
   const d = node.data;
-  const status = useStore((s) => s.statuses[node.id]);
-  const roles = useStore((s) => s.config?.roles);
-  const wsRoles = useStore((s) => s.workspaces.find((w) => w.id === wsId)?.roles);
-  const role = [...(wsRoles ?? []), ...(roles ?? [])].find((r) => r.id === d.roleId);
+  const status = useStore((s) => s.statuses[node.id]) ?? 'exited';
+  const role = useStore((s) => (d.roleId ? [...(s.workspaces.find((w) => w.id === wsId)?.roles ?? []), ...(s.config?.roles ?? [])].find((r) => r.id === d.roleId)?.name : undefined));
   const why = useStore((s) => s.attention[node.id]);
   const helper = useStore((s) => s.helper);
+  const shell = d.agentType === 'shell';
   return (
-    <div className={`card terminal ${selected ? 'sel' : ''} st-${status ?? 'exited'}`} style={{ ['--accent' as string]: d.color }}>
-      <NodeResizer isVisible={selected} minWidth={360} minHeight={200} onResizeEnd={resizeEnd(wsId, node.id)} />
-      <Ports />
-      <header className="drag-handle" onDoubleClick={() => rename(wsId, node as never)}>
-        <StatusDot status={status} />
-        <span className="ico">{d.icon || (d.agentType === 'shell' ? '›_' : '✦')}</span>
-        <b className="title">{d.name}</b>
-        {d.maestro && <span className="tag">maestro</span>}
-        {role && <span className="tag" title={role.prompt}>{role.name}</span>}
-        <span className={`status-label st-${status ?? 'exited'}`}>{STATUS_LABEL[status ?? 'exited']}</span>
+    <Frame id={node.id} wsId={wsId} selected={selected} className={`terminal st-${status}`} style={{ ['--accent' as string]: d.color }} min={[360, 200]}>
+      <header className="drag-handle" onDoubleClick={expandOnDouble(node.id)}>
+        <Tile icon={AGENT_ICON[d.agentType] ?? AGENT_ICON.custom} color={d.color} emoji={d.icon} size={22} />
+        <Title wsId={wsId} node={node} />
+        {d.maestro && <span className="crown" title="Orquestrador: enxerga e coordena os agentes deste andar"><Crown size={13} /></span>}
+        {role && <span className="tag">{role}</span>}
+        <span className={`status st-${status}`}><StatusDot status={status} /> {STATUS_LABEL[status]}</span>
         <span className="spacer" />
         <div className="seg mini nodrag">
-          <button className={!d.chat ? 'on' : ''} title="Terminal" onClick={() => d.chat && update(wsId, node.id, { chat: false })}>Terminal</button>
-          <button className={d.chat ? 'on' : ''} title="Conversa formatada" onClick={() => !d.chat && update(wsId, node.id, { chat: true })}>Chat</button>
+          <button className={!d.chat ? 'on' : ''} onClick={() => d.chat && update(wsId, node.id, { chat: false })}>Terminal</button>
+          <button className={d.chat ? 'on' : ''} onClick={() => !d.chat && update(wsId, node.id, { chat: true })}>Conversa</button>
         </div>
-        {helper && d.agentType !== 'shell' && <Icon title="Ombro: resumir o que este agente fez" onClick={() => op('ombro.now', { nodeId: node.id }).then(() => setState({ side: 'ombro' })).catch((e) => toast((e as Error).message, 'Ombro'))}>✧</Icon>}
-        <Icon title="Interromper (Ctrl-C)" onClick={() => op('node.interrupt', { nodeId: node.id })}>⏹</Icon>
-        <Icon title="Reiniciar processo" onClick={() => op('node.restart', { nodeId: node.id })}>↻</Icon>
-        <Icon title="Configurar" onClick={() => configureTerminal(wsId, node)}>⚙</Icon>
-        <Icon title="Remover" onClick={() => remove(wsId, node, 'terminal')}>✕</Icon>
+        <span className="acts">
+          {helper && !shell && <Icon title="Ombro: resumir o que este agente fez" onClick={() => op('ombro.now', { nodeId: node.id }).then(() => setState({ side: 'ombro' })).catch((e) => toast((e as Error).message, 'Ombro'))}><ScanEye size={14} /></Icon>}
+          <Icon title="Interromper (Ctrl-C)" onClick={() => op('node.interrupt', { nodeId: node.id }).catch(err)}><CircleStop size={14} /></Icon>
+          <Icon title="Reiniciar processo" onClick={() => op('node.restart', { nodeId: node.id }).catch(err)}><RotateCw size={14} /></Icon>
+          <Icon title="Ajustes deste cartão, no painel ao lado" onClick={() => { setState({ side: 'card' }); focusCard(node.id); }}><SlidersHorizontal size={14} /></Icon>
+          <ExpandButton id={node.id} />
+        </span>
+        <RemoveButton wsId={wsId} node={node} />
       </header>
-      {status === 'attention' && (
-        <div className="attention-bar">
-          <b>Precisa de você:</b> {d.name} {why ?? 'espera uma resposta'}. Responda no terminal abaixo; enquanto isso, o Palco não envia nada para ele.
-        </div>
-      )}
-      <LinksBar wsId={wsId} nodeId={node.id} empty="sem cordas: ligue a um agente, nota ou portal para ele enxergar" />
+      {status === 'attention' && <div className="attention-bar"><b>{d.name} precisa de você:</b> {why ?? 'espera uma resposta'}. Responda abaixo; até lá, nada é enviado para ele.</div>}
+      <LinksBar wsId={wsId} nodeId={node.id} empty={d.maestro ? 'Enxerga todos os agentes deste andar' : 'Puxe uma corda da borda para ligar'} />
       <div className="body">{d.chat ? <ChatView id={node.id} name={d.name} /> : <XTerm id={node.id} />}</div>
-    </div>
+      {shell && !d.chat && <Assistant nodeId={node.id} />}
+    </Frame>
   );
 });
-
-async function configureTerminal(wsId: string, node: PalcoNode<TerminalData>) {
-  const s = getState();
-  const ws = s.workspaces.find((w) => w.id === wsId);
-  const roles = [...(ws?.roles ?? []), ...(s.config?.roles ?? [])];
-  const d = node.data;
-  const r = await dialog(`Configurar ${d.name}`, [
-    { key: 'name', label: 'Nome', value: d.name },
-    { key: 'command', label: 'Comando', value: d.command, placeholder: 'vazio = shell', hint: 'Mudar comando, pasta ou role reinicia o processo.' },
-    { key: 'cwd', label: 'Pasta', value: d.cwd },
-    { key: 'roleId', label: 'Role', type: 'select', value: d.roleId ?? '', options: [{ value: '', label: '(nenhuma)' }, ...roles.map((x) => ({ value: x.id, label: x.name }))] },
-    { key: 'color', label: 'Cor', value: d.color },
-    { key: 'icon', label: 'Ícone (emoji)', value: d.icon ?? '' },
-    { key: 'maestro', label: 'Maestro (coordena a equipe)', type: 'checkbox', value: String(!!d.maestro) },
-  ], { submit: 'Salvar' });
-  if (!r) return;
-  const restart = r.command !== d.command || r.cwd !== d.cwd || (r.roleId || undefined) !== d.roleId;
-  await update(wsId, node.id, { name: r.name, command: r.command, cwd: r.cwd, roleId: r.roleId || undefined, color: r.color, icon: r.icon || undefined, maestro: r.maestro === 'true' });
-  if (restart) await op('node.restart', { nodeId: node.id });
-}
 
 // ---------------------------------------------------------------------- note
 export const NoteNode = memo(({ data, selected }: NodeProps) => {
@@ -158,22 +173,19 @@ export const NoteNode = memo(({ data, selected }: NodeProps) => {
   const save = useDebounced((v: string) => op('note.write', { wsId, nodeId: node.id, content: v }), 400);
   const bg = noteColor(d.color);
   return (
-    <div className={`card note ${selected ? 'sel' : ''}`} style={{ ['--note' as string]: bg }}>
-      <NodeResizer isVisible={selected} minWidth={180} minHeight={120} onResizeEnd={resizeEnd(wsId, node.id)} />
-      <Ports />
-      <header className="drag-handle" onDoubleClick={() => rename(wsId, node as never)}>
-        <b className="title">{d.name}</b>
-        {d.stack && <span className="tag">🗂 {d.stack}</span>}
+    <Frame id={node.id} wsId={wsId} selected={selected} className="note" style={{ ['--note' as string]: bg }} min={[180, 120]}>
+      <header className="drag-handle" onDoubleClick={expandOnDouble(node.id)}>
+        <StickyNote size={15} />
+        <Title wsId={wsId} node={node} />
+        {d.stack && <span className="tag">{d.stack}</span>}
         <span className="spacer" />
-        <select className="mini nodrag" value={d.color} title="Cor" onChange={(e) => update(wsId, node.id, { color: e.target.value })}>
-          {Object.keys(NOTE_COLORS).map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-        <Icon title={d.locked ? 'Destrancar (agentes podem editar)' : 'Trancar (agentes só leem)'} onClick={() => update(wsId, node.id, { locked: !d.locked })}>{d.locked ? '🔒' : '🔓'}</Icon>
-        <Icon title={editing ? 'Visualizar' : 'Editar'} onClick={() => { setEditing(!editing); update(wsId, node.id, { preview: editing }); }}>{editing ? '👁' : '✎'}</Icon>
-        <Icon title="Enviar o conteúdo aos agentes ligados a esta nota" onClick={() => op<number>('node.sendNote', { nodeId: node.id }).then((n) => toast(`Nota enviada a ${n} agente(s).`, d.name)).catch((e) => toast((e as Error).message, d.name))}>➤</Icon>
-        <Icon title="Remover" onClick={() => remove(wsId, node, 'nota')}>✕</Icon>
+        <Icon title={d.locked ? 'Destrancar (agentes podem editar)' : 'Trancar (agentes só leem)'} onClick={() => update(wsId, node.id, { locked: !d.locked })}>{d.locked ? <Lock size={14} /> : <LockOpen size={14} />}</Icon>
+        <Icon title={editing ? 'Visualizar' : 'Editar'} onClick={() => { setEditing(!editing); update(wsId, node.id, { preview: editing }); }}>{editing ? <Eye size={14} /> : <Pencil size={14} />}</Icon>
+        <Icon title="Enviar o conteúdo aos agentes ligados a esta nota" onClick={() => op<number>('node.sendNote', { nodeId: node.id }).then((n) => toast(`Nota enviada a ${n} agente(s).`, d.name)).catch((e) => toast((e as Error).message, d.name))}><Send size={14} /></Icon>
+        <ExpandButton id={node.id} />
+        <RemoveButton wsId={wsId} node={node} />
       </header>
-      <LinksBar wsId={wsId} nodeId={node.id} empty="nenhum agente lê esta nota: ligue com uma corda" />
+      <LinksBar wsId={wsId} nodeId={node.id} empty="Puxe uma corda até um agente para ele ler" />
       <div className="body nodrag nowheel">
         {editing ? (
           <textarea
@@ -185,15 +197,31 @@ export const NoteNode = memo(({ data, selected }: NodeProps) => {
           />
         ) : (
           <div className="note-preview" onDoubleClick={() => setEditing(true)}>
-            {text.trim() ? <Markdown src={text} /> : <span className="muted">Nota vazia — clique duas vezes para escrever.</span>}
+            {text.trim() ? <Markdown src={text} /> : <span className="muted">Nota vazia. Duplo clique para escrever.</span>}
           </div>
         )}
       </div>
-    </div>
+    </Frame>
   );
 });
 
 // -------------------------------------------------------------------- portal
+/** Asks for live pictures only while the card is on screen in a visible tab: each one costs the Mac work. */
+function useWatch(id: string, ref: React.RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    let near = false, on = false;
+    const sync = () => {
+      const want = near && !document.hidden;
+      if (want !== on) { on = want; send({ t: want ? 'watch' : 'unwatch', id }); }
+    };
+    const io = new IntersectionObserver(([e]) => { near = e.isIntersecting; sync(); });
+    io.observe(ref.current!);
+    document.addEventListener('visibilitychange', sync);
+    const off = onMessage((m) => { if (m.t === 'open') { on = false; sync(); } }); // the server forgot this tab
+    return () => { io.disconnect(); document.removeEventListener('visibilitychange', sync); off(); if (on) send({ t: 'unwatch', id }); };
+  }, [id]);
+}
+
 export const PortalNode = memo(({ data, selected }: NodeProps) => {
   const { node, wsId } = data as NodeDataIn<PortalData>;
   const d = node.data;
@@ -210,10 +238,9 @@ export const PortalNode = memo(({ data, selected }: NodeProps) => {
       if (m.t === 'frame' && img.current) { img.current.src = `data:image/jpeg;base64,${m.data}`; setHasFrame(true); setErr(''); }
       if (m.t === 'portal-error') setErr(m.error);
     });
-    const offOpen = onMessage((m) => { if (m.t === 'open') send({ t: 'watch', id: node.id }); });
-    send({ t: 'watch', id: node.id });
-    return () => { off(); offOpen(); send({ t: 'unwatch', id: node.id }); };
+    return () => { off(); };
   }, [node.id]);
+  useWatch(node.id, body);
 
   // keep the remote viewport equal to the on-screen size so pixels map 1:1
   const pushViewport = useDebounced((w: number, h: number) => send({ t: 'portal-viewport', id: node.id, width: w, height: h }), 500);
@@ -237,22 +264,21 @@ export const PortalNode = memo(({ data, selected }: NodeProps) => {
   const btn = (b: number) => (b === 2 ? 'right' : b === 1 ? 'middle' : 'left');
 
   return (
-    <div className={`card portal ${selected ? 'sel' : ''}`}>
-      <NodeResizer isVisible={selected} minWidth={320} minHeight={240} onResizeEnd={resizeEnd(wsId, node.id)} />
-      <Ports />
-      <header className="drag-handle" onDoubleClick={(e) => { if ((e.target as HTMLElement).tagName !== 'INPUT') void rename(wsId, node as never); }}>
-        <span className="ico">🌐</span>
-        <b className="title">{d.name}</b>
-        <Icon title="Voltar" onClick={() => input({ kind: 'back' })}>←</Icon>
-        <Icon title="Avançar" onClick={() => input({ kind: 'forward' })}>→</Icon>
-        <Icon title="Recarregar" onClick={() => input({ kind: 'reload' })}>↻</Icon>
+    <Frame id={node.id} wsId={wsId} selected={selected} className="portal" min={[320, 240]}>
+      <header className="drag-handle" onDoubleClick={expandOnDouble(node.id)}>
+        <Tile icon={Globe} color="#3784f4" size={22} />
+        <Title wsId={wsId} node={node} />
+        <Icon title="Voltar" onClick={() => input({ kind: 'back' })}><ArrowLeft size={15} /></Icon>
+        <Icon title="Avançar" onClick={() => input({ kind: 'forward' })}><ArrowRight size={15} /></Icon>
+        <Icon title="Recarregar" onClick={() => input({ kind: 'reload' })}><RotateCw size={14} /></Icon>
         <form className="urlbar nodrag" onSubmit={(e) => { e.preventDefault(); input({ kind: 'navigate', url }); }}>
-          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="endereço ou localhost:3000" spellCheck={false} />
+          <input autoFocus={!d.url} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Endereço ou localhost:3000" spellCheck={false} />
         </form>
         <select className="mini nodrag" value={d.ua ?? 'desktop'} title="Dispositivo" onChange={(e) => void fetchUa(node.id, e.target.value)}>
           <option value="desktop">desktop</option><option value="ios">iPhone</option><option value="android">Android</option>
         </select>
-        <Icon title="Remover" onClick={() => remove(wsId, node, 'portal')}>✕</Icon>
+        <ExpandButton id={node.id} />
+        <RemoveButton wsId={wsId} node={node} />
       </header>
       <div
         className="body portal-view nodrag nowheel nopan"
@@ -277,7 +303,7 @@ export const PortalNode = memo(({ data, selected }: NodeProps) => {
         <img ref={img} alt="" draggable={false} style={{ aspectRatio: `${d.viewport.width} / ${d.viewport.height}`, opacity: hasFrame ? 1 : 0 }} />
         {!hasFrame && <div className="portal-wait">{err ? `Erro: ${err}` : d.url ? 'Abrindo navegador…' : 'Digite um endereço acima.'}</div>}
       </div>
-    </div>
+    </Frame>
   );
 });
 
@@ -309,28 +335,27 @@ export const BandNode = memo(({ data, selected }: NodeProps) => {
   };
   const busy = members.filter((m) => statuses[m.id] === 'busy').length;
   return (
-    <div className={`card band ${selected ? 'sel' : ''}`} style={{ ['--accent' as string]: d.color }}>
-      <NodeResizer isVisible={selected} minWidth={200} minHeight={120} onResizeEnd={resizeEnd(wsId, node.id)} />
-      <Ports />
-      <header className="drag-handle" onDoubleClick={() => rename(wsId, node as never)}>
-        <span className="ico">{d.icon || '🎼'}</span>
-        <b className="title">{d.name}</b>
+    <Frame id={node.id} wsId={wsId} selected={selected} className="band" style={{ ['--accent' as string]: d.color }} min={[200, 120]}>
+      <header className="drag-handle" onDoubleClick={expandOnDouble(node.id)}>
+        <Tile icon={Users} color={d.color} emoji={d.icon} size={22} />
+        <Title wsId={wsId} node={node} />
         <span className="muted small">{busy}/{members.length} trabalhando</span>
         <span className="spacer" />
-        <Icon title="Adicionar terminais selecionados" onClick={addSelected}>＋</Icon>
-        <Icon title="Dissolver band" onClick={() => remove(wsId, node, 'band')}>✕</Icon>
+        <Icon title="Adicionar terminais selecionados" onClick={addSelected}><Plus size={15} /></Icon>
+        <ExpandButton id={node.id} />
+        <RemoveButton wsId={wsId} node={node} />
       </header>
       <ul className="body band-list nodrag nowheel">
         {[...members].sort((a, b) => Number(!!b.data.maestro) - Number(!!a.data.maestro)).map((m) => (
-          <li key={m.id} onClick={() => setState({ focusNode: { id: m.id, at: Date.now() } })}>
+          <li key={m.id} onClick={() => focusCard(m.id)}>
             <StatusDot status={statuses[m.id]} />
-            <span>{m.data.maestro ? '★ ' : ''}{m.data.name}</span>
+            <span>{m.data.name}{m.data.maestro && <Crown size={12} />}</span>
             <span className="muted small">{STATUS_LABEL[statuses[m.id] ?? 'exited']}</span>
             <b className="x" title="Tirar da band" onClick={(e) => { e.stopPropagation(); void op('band.setMembers', { wsId, bandId: node.id, members: d.members.filter((x) => x !== m.id) }); }}>×</b>
           </li>
         ))}
       </ul>
-    </div>
+    </Frame>
   );
 });
 
@@ -366,6 +391,7 @@ export const DeviceNode = memo(({ data, selected }: NodeProps) => {
   const { node, wsId } = data as NodeDataIn<DeviceData>;
   const d = node.data;
   const img = useRef<HTMLImageElement>(null);
+  const screen = useRef<HTMLDivElement>(null);
   const [err, setErr] = useState('');
   const [size, setSize] = useState<{ w: number; h: number }>();
   const down = useRef<{ x: number; y: number; t: number } | undefined>(undefined);
@@ -378,9 +404,9 @@ export const DeviceNode = memo(({ data, selected }: NodeProps) => {
       }
       if (m.t === 'portal-error') setErr(m.error);
     });
-    send({ t: 'watch', id: node.id });
-    return () => { off(); send({ t: 'unwatch', id: node.id }); };
+    return () => { off(); };
   }, [node.id]);
+  useWatch(node.id, screen);
   const pt = (e: React.MouseEvent) => {
     const r = img.current!.getBoundingClientRect();
     const w = img.current!.naturalWidth, h = img.current!.naturalHeight;
@@ -388,22 +414,22 @@ export const DeviceNode = memo(({ data, selected }: NodeProps) => {
   };
   const input = (ev: Record<string, unknown>) => send({ t: 'device-input', id: node.id, ev });
   return (
-    <div className={`card device ${selected ? 'sel' : ''}`}>
-      <NodeResizer isVisible={selected} minWidth={220} minHeight={360} keepAspectRatio onResizeEnd={resizeEnd(wsId, node.id)} />
-      <Ports />
-      <header className="drag-handle" onDoubleClick={() => rename(wsId, node as never)}>
-        <span className="ico">{d.platform === 'ios' ? '' : '🤖'}</span>
-        <b className="title">{d.name}</b>
+    <Frame id={node.id} wsId={wsId} selected={selected} className="device" min={[220, 360]} ratio>
+      <header className="drag-handle" onDoubleClick={expandOnDouble(node.id)}>
+        <Tile icon={Smartphone} color="#12b76a" size={22} />
+        <Title wsId={wsId} node={node} />
         <span className="tag">{d.platform === 'ios' ? 'Simulador iOS' : 'Android'}</span>
         <span className="spacer" />
         {d.platform === 'android' && <>
-          <Icon title="Voltar" onClick={() => input({ kind: 'key', key: 'back' })}>◁</Icon>
-          <Icon title="Início" onClick={() => input({ kind: 'key', key: 'home' })}>○</Icon>
+          <Icon title="Voltar" onClick={() => input({ kind: 'key', key: 'back' })}><Triangle size={13} style={{ rotate: '-90deg' }} /></Icon>
+          <Icon title="Início" onClick={() => input({ kind: 'key', key: 'home' })}><Circle size={13} /></Icon>
         </>}
-        <Icon title="Remover" onClick={() => remove(wsId, node, 'dispositivo')}>✕</Icon>
+        <ExpandButton id={node.id} />
+        <RemoveButton wsId={wsId} node={node} />
       </header>
-      <LinksBar wsId={wsId} nodeId={node.id} empty="ligue a um agente para ele operar o aparelho" />
+      <LinksBar wsId={wsId} nodeId={node.id} empty="Puxe uma corda até um agente para ele operar o aparelho" />
       <div
+        ref={screen}
         className="body device-view nodrag nowheel nopan"
         tabIndex={0}
         onMouseDown={(e) => { if (img.current?.naturalWidth) down.current = { ...pt(e), t: Date.now() }; }}
@@ -425,7 +451,7 @@ export const DeviceNode = memo(({ data, selected }: NodeProps) => {
         <img ref={img} alt="" draggable={false} onLoad={() => img.current && setSize({ w: img.current.naturalWidth, h: img.current.naturalHeight })} style={{ opacity: size ? 1 : 0 }} />
         {!size && <div className="portal-wait">{err ? <span>{err}</span> : 'Conectando ao aparelho…'}</div>}
       </div>
-    </div>
+    </Frame>
   );
 });
 

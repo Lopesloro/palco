@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import type { IPty } from 'node-pty';
@@ -24,6 +25,11 @@ export type SessionStatus = 'starting' | 'busy' | 'idle' | 'attention' | 'exited
  */
 const ATTENTION: [RegExp, string][] = [
   [/do you trust|trust (this|the) (folder|files|directory|contents)/i, 'pergunta se confia na pasta'],
+  // Muse Code: approval cards, login (also what it leaves behind on quitting without one), "⟩" menus
+  [/^\s*Would you like to (run the following command|allow this [\w ]+)\?/m, 'pede permissão para uma ação'],
+  [/Log in with browser[^]*Esc to quit\s*$|Not logged in\. Run muse again to log in\.(\n[^\n]*){0,2}$/, 'pede login'],
+  [/^\s*Enter to (select|toggle) · /m, 'faz uma pergunta'],
+  [/^\s*⟩\s+\S/m, 'mostra um menu de opções'],
   [/^\s*[›❯>]\s*1[.)]\s+\S/m, 'mostra um menu de opções'],
   [/press enter to continue|enter to confirm/i, 'espera uma confirmação'],
   [/\((y\/n|yes\/no)\)\s*:?\s*$|\[(y\/n|Y\/n|y\/N)\]\s*:?\s*$/m, 'faz uma pergunta de sim ou não'],
@@ -35,7 +41,19 @@ export function attentionReason(screen: string): string | undefined {
   return ATTENTION.find(([re]) => re.test(tail))?.[1];
 }
 
-const RULE = /^\s*[─━═-]{20,}\s*$/;
+/** A horizontal rule, bare or with a title in it ("── Voice input ────", Muse). */
+const RULE = /^\s*[─━═-]{20,}\s*$|^\s*[─━═]{2,} .* [─━═]{3,}\s*$/;
+
+/**
+ * True while an agent shows that it is thinking on a screen that does not move. Muse leaves
+ * "◆ Thinking (esc to interrupt)" still above its input box until the model answers, so silence
+ * alone would pass for the end of the work. Without the box below it, the agent has already quit.
+ */
+export function stillWorking(screen: string): boolean {
+  const lines = screen.split('\n').slice(-16);
+  const status = lines.map((l) => /^\s*◆ .*esc to interrupt\)/.test(l)).lastIndexOf(true);
+  return status >= 0 && lines.slice(status + 1).some((l) => RULE.test(l)) && !attentionReason(screen);
+}
 
 /** Removes a TUI's input box and status bar from the bottom of a transcript. */
 function dropInputBox(lines: string[]): string[] {
@@ -43,9 +61,10 @@ function dropInputBox(lines: string[]): string[] {
   const rules = lines.map((l, i) => (RULE.test(l) ? i : -1)).filter((i) => i >= 0 && i >= lines.length - 14);
   if (rules.length >= 2) lines = lines.slice(0, rules[rules.length - 2]);
   else if (rules.length === 1) lines = lines.slice(0, rules[0]);
-  // TUIs without rules (Codex): the trailing input line ("› …") and the status under it
+  // TUIs without rules (Codex): the trailing input line ("› …") and the status under it.
+  // Muse: the live status line ("◆ Thinking (esc to interrupt)") above its input box.
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
-    if (/^\s*[›❯]\s/.test(lines[i])) { lines = lines.slice(0, i); break; }
+    if (/^\s*[›❯]\s|^\s*◆ .*esc to interrupt\)/.test(lines[i])) { lines = lines.slice(0, i); break; }
   }
   return lines;
 }
@@ -69,18 +88,18 @@ export function extractReply(transcript: string, prompt: string): string {
       // skip the rest of the echoed prompt (it may wrap over several lines)
       const promptLines = prompt.split('\n').length;
       let j = at + 1;
-      while (j < lines.length && j < at + promptLines + 6 && /^\s{2,}\S/.test(lines[j]) && !/^\s*[⏺●•]/.test(lines[j])) j++;
+      while (j < lines.length && j < at + promptLines + 6 && /^\s{2,}\S/.test(lines[j]) && !/^\s*[⏺●•◆]/.test(lines[j])) j++;
       lines = lines.slice(j);
     }
   }
   lines = dropInputBox(lines);
-  // Claude (⏺) and Codex (•) mark each message; keep the agent's last real message, not tool calls
-  const TOOL = /^\s*[⏺•●]\s+(Ran\b|Explored\b|Working\b|Edited\b|Searched\b|Called\b|(Bash|Read|Edit|MultiEdit|Write|Update|Skill|Task|Agent|Grep|Glob|LS|WebFetch|WebSearch|TodoWrite|NotebookEdit|mcp__[\w-]+)\()/;
+  // Claude (⏺), Codex (•) and Muse (◆) mark each message; keep the agent's last real message, not tool calls
+  const TOOL = /^\s*[⏺•●◆]\s+(!\s|Worked for\b|Ran\b|Explored\b|Working\b|Edited\b|Searched\b|Called\b|(Bash|Read|Edit|MultiEdit|Write|Update|Skill|Task|Agent|Grep|Glob|LS|WebFetch|WebSearch|TodoWrite|NotebookEdit|mcp__[\w-]+)\()/;
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (/^\s*[⏺•●]\s+\S/.test(lines[i]) && !TOOL.test(lines[i])) { lines = lines.slice(i); break; }
+    if (/^\s*[⏺•●◆]\s+\S/.test(lines[i]) && !TOOL.test(lines[i])) { lines = lines.slice(i); break; }
   }
-  while (lines.length && (/^\s*✻\s/.test(lines[lines.length - 1]) || !lines[lines.length - 1].trim())) lines.pop();
-  const out = lines.join('\n').replace(/^\s*[•⏺●]\s?/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  while (lines.length && (/^\s*✻\s|^\s*◆ Worked for /.test(lines[lines.length - 1]) || !lines[lines.length - 1].trim())) lines.pop();
+  const out = lines.join('\n').replace(/^\s*[•⏺●◆]\s?/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   return out || transcript.split('\n').slice(-30).join('\n').trim();
 }
 
@@ -144,6 +163,19 @@ export class Session extends EventEmitter {
 
   write(data: string) {
     if (this.pty && !this.exited) this.pty.write(data);
+  }
+
+  /**
+   * True when the shell around the agent is what reads the keyboard: the agent is not up yet, was never
+   * installed or has quit. A task typed now would run as shell commands.
+   */
+  get atShell() {
+    if (!this.pty || this.exited) return true;
+    try {
+      return Number(execFileSync('ps', ['-o', 'tpgid=', '-p', String(this.pty.pid)]).toString()) === this.pty.pid;
+    } catch {
+      return true;
+    }
   }
 
   /** Called after output is parsed; marks activity only when the screen really changed. */
@@ -218,15 +250,16 @@ export class SessionManager extends EventEmitter {
       else if (s.lastOutputAt === 0 && t - s.startedAt < 4000) next = 'starting';
       else if (t - s.lastOutputAt < this.idleMs) next = 'busy';
       else {
-        s.attention = attentionReason(s.screen());
-        next = s.attention ? 'attention' : 'idle';
+        const screen = s.screen();
+        s.attention = attentionReason(screen);
+        next = s.attention ? 'attention' : stillWorking(screen) ? 'busy' : 'idle';
       }
       if (next !== s.status) {
         if (next === 'attention') this.emit('attention', s.wsId, s.nodeId, s.attention);
         s.status = next;
         this.emit('status', s.wsId, s.nodeId, next);
         s.emit('status', next);
-        if (next === 'idle' && s.pendingInitialPrompt) {
+        if (next === 'idle' && s.pendingInitialPrompt && !s.atShell) {
           const p = s.pendingInitialPrompt;
           s.pendingInitialPrompt = undefined;
           typePrompt(s, p);
@@ -353,6 +386,7 @@ export class SessionManager extends EventEmitter {
     if (!s.exited) {
       this.persistScrollback(s);
       try { s.pty?.kill('SIGHUP'); } catch { /* already gone */ }
+      s.pty = undefined; // late writes must go nowhere: its file descriptor may already be someone else's
     }
     if (removeFiles) fs.rmSync(this.store.scrollbackPath(s.wsId, nodeId), { force: true });
   }

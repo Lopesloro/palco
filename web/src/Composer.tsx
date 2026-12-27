@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUp, Image, X } from 'lucide-react';
 import { op, upload } from './api';
+import { iconOf } from './icons';
 import { toast, useStore } from './store';
 import type { PalcoNode, Workspace } from './types';
 
@@ -22,13 +24,6 @@ export function Composer({ ws }: { ws: Workspace }) {
   }, [mentioned, named, selection]);
   const draftKey = `palco.draft.${targets.map((t) => t.id).sort().join(',') || ws.id}`;
 
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); ta.current?.focus(); }
-    };
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, []);
   useEffect(() => { if (!text) setText(localStorage.getItem(draftKey) ?? ''); }, [draftKey]);
   useEffect(() => { if (text) localStorage.setItem(draftKey, text); else localStorage.removeItem(draftKey); }, [text, draftKey]);
 
@@ -77,14 +72,14 @@ export function Composer({ ws }: { ws: Workspace }) {
         <span className="muted small">Para</span>
         {targets.length
           ? targets.map((t) => <b key={t.id} className="chip">{nm(t)}</b>)
-          : <span className="muted small">selecione cartões no canvas ou escreva @Nome</span>}
+          : <span className="muted small">selecione cartões ou escreva @Nome</span>}
       </div>
-      {files.length > 0 && <div className="chips">{files.map((f, i) => <span key={f} className="chip">🖼 {f.split('/').pop()} <b onClick={() => setFiles(files.filter((_, j) => j !== i))}>×</b></span>)}</div>}
+      {files.length > 0 && <div className="chips">{files.map((f, i) => <span key={f} className="chip"><Image size={12} /> {f.split('/').pop()} <b onClick={() => setFiles(files.filter((_, j) => j !== i))}><X size={11} /></b></span>)}</div>}
       <textarea
         ref={ta}
         value={text}
         rows={1}
-        placeholder="Mensagem para os agentes… (@ menciona agentes, notas e portais · Enter envia · Shift+Enter quebra linha · ⌘K foca)"
+        placeholder="Peça algo. @ menciona agentes, notas e navegadores"
         onInput={(e) => { const el = e.currentTarget; el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 180)}px`; }}
         onChange={(e) => onChange(e.target.value, e.target.selectionStart)}
         onPaste={async (e) => {
@@ -104,12 +99,12 @@ export function Composer({ ws }: { ws: Workspace }) {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); }
         }}
       />
-      <button className="primary send" disabled={!text.trim()} onClick={() => void submit()}>Enviar</button>
+      <button className="primary send" disabled={!text.trim()} title="Enviar (Enter)" aria-label="Enviar" onClick={() => void submit()}><ArrowUp size={18} /></button>
       {mention && options.length > 0 && (
         <ul className="mentions">
           {options.map((n, i) => (
             <li key={n.id} className={i === mention.idx ? 'on' : ''} onMouseDown={(e) => { e.preventDefault(); pick(n); }}>
-              {n.type === 'terminal' ? '✦' : n.type === 'note' ? '📝' : '🌐'} {nm(n)}
+              {(() => { const I = iconOf(n); return <I size={14} />; })()} {nm(n)}
             </li>
           ))}
         </ul>

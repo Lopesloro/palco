@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Core, PalcoError, nameOf } from './core.js';
+import { Core, PalcoError, guessAgentType, isMaestro, nameOf, waitingForHuman } from './core.js';
 import type { Floors } from './floors.js';
 import type { Routines } from './routines.js';
 import { describeSchedule } from './routines.js';
@@ -11,14 +11,17 @@ import { DEVICE_HELP } from './devices.js';
 import type { Ombro } from './ombro.js';
 import { uid, now, randomColor } from './store.js';
 import type {
-  BandData, NoteData, PalcoNode, Partitura, PortalData, Preset, Role, Routine, TerminalData, Workspace,
+  BandData, Floor, NoteData, PalcoNode, Partitura, PortalData, Preset, Role, Routine, TerminalData, Tier, Workspace,
 } from './types.js';
 
 const BOOL = new Set([
   'raw', 'without-me', 'copy', 'copy-ground', 'no-git', 'existing-branch', 'keep-branch', 'keep-folder', 'force',
   'delete-branch', 'keep-floor', 'clear', 'none', 'full', 'no-skip-if-busy', 'skip-if-busy', 'help', 'json', 'root',
-  'disable', 'locked', 'unlocked', 'right', 'double',
+  'disable', 'locked', 'unlocked', 'right', 'double', 'wait', 'no-wait',
 ]);
+
+const TIERS: Record<Tier, string> = { easy: 'fácil', standard: 'padrão', hard: 'difícil', review: 'revisão' };
+const MAX_DELEGATED = 8;
 
 export interface Parsed {
   pos: string[];
@@ -56,6 +59,13 @@ Comunicação
   palco check "Nome"                          lê a tela atual do agente
   palco say "texto" | palco say <<'EOF'       responde no Palco Chat (--file, --attach)
   palco notify "mensagem"                     notificação do sistema
+
+Níveis de tarefa (o maestro do andar e o usuário)
+  palco tiers                                 qual preset atende cada nível: easy, standard, hard, review
+  palco delegate --level easy|standard|hard|review "tarefa" [--name N] [--no-wait] [--timeout 30m]
+                                              usa um agente livre desse nível ou recruta um, manda e espera a resposta
+  palco review "o que revisar" [--timeout 30m]    o mesmo, no nível review (o crítico)
+  O maestro alcança o andar inteiro sem corda, e o andar o alcança de volta. Shells sempre precisam de corda.
 
 Notas
   palco note create ["conteúdo"] [--name N] [--stack F] [--color C]
@@ -132,6 +142,9 @@ export class Commands {
       case 'notify': this.core.notify(p.pos.join(' ') || ctx.stdin || ''); return 'Notificação enviada.';
       case 'note': return this.note(p, ctx);
       case 'recruit': return this.recruit(p, ctx);
+      case 'tiers': return this.tiers();
+      case 'delegate': return this.delegate(p, ctx, str(p.flags.level));
+      case 'review': return this.delegate(p, ctx, 'review');
       case 'dismiss': return this.dismiss(p, ctx);
       case 'connect': return this.connect(p, ctx);
       case 'arrange': return this.arrange(p, ctx);
@@ -161,7 +174,9 @@ export class Commands {
       const rr = n.data.roleId ? this.core.sessions.findRole(this.core.locate(n.id).ws, n.data.roleId) : undefined;
       return rr ? ` — role: ${rr.name}` : '';
     };
+    const free = (n: PalcoNode) => (r.viaMaestro.has(n.id) ? ' [sem corda, pelo maestro]' : '');
     const lines = [`You: ${nameOf(node)}  (workspace: ${ws.name}, andar: ${floor?.name ?? '?'})`];
+    if (isMaestro(node)) lines.push('Você é o maestro deste andar: alcança sem corda todos os agentes, notas, portais e bands daqui. Shells e outros andares precisam de corda.');
     const myBand = this.core.bandOf(node.id);
     lines.push('', 'Agentes:');
     if (!r.agents.length) lines.push('  (nenhum — recrute com `palco recruit` ou conecte no canvas)');
@@ -169,21 +184,21 @@ export class Commands {
       const aws = this.core.locate(a.id).ws;
       const fl = aws.floors.find((f) => f.id === a.floorId);
       const where = aws.id !== ws.id ? '' : fl && fl.id !== node.floorId ? ` [andar ${fl.name}]` : '';
-      lines.push(`  - ${this.core.displayName(a, ws)} (${a.data.agentType}, ${st(a)})${where}${role(a)}`);
+      lines.push(`  - ${this.core.displayName(a, ws)} (${a.data.agentType}, ${st(a)}${isMaestro(a) ? ', maestro' : ''})${where}${role(a)}${free(a)}`);
     }
     if (r.bands.length) {
       lines.push('', 'Bands:');
-      for (const b of r.bands) lines.push(`  - ${nameOf(b)}${b.id === myBand?.id ? ' (você está nela)' : ''}: ${b.data.members.map((m) => nameOf(this.core.nodeById(m)!)).join(', ')}`);
+      for (const b of r.bands) lines.push(`  - ${nameOf(b)}${b.id === myBand?.id ? ' (você está nela)' : ''}${free(b)}: ${b.data.members.map((m) => nameOf(this.core.nodeById(m)!)).join(', ')}`);
     }
     lines.push('', 'Notas:');
     if (!r.notes.length) lines.push('  (nenhuma)');
     for (const { node: n, depth } of r.notes) {
       const tags = [n.data.stack ? `fichário: ${n.data.stack}` : '', n.data.locked ? 'locked: true' : ''].filter(Boolean).join(', ');
-      lines.push(`  ${'  '.repeat(depth)}- ${nameOf(n)}${tags ? ` (${tags})` : ''}`);
+      lines.push(`  ${'  '.repeat(depth)}- ${nameOf(n)}${tags ? ` (${tags})` : ''}${free(n)}`);
     }
     lines.push('', 'Portais:');
     if (!r.portals.length) lines.push('  (nenhum)');
-    for (const pt of r.portals) lines.push(pt.type === 'device' ? `  - ${nameOf(pt)} (dispositivo ${(pt.data as unknown as { platform: string }).platform}: palco device)` : `  - ${nameOf(pt)} → ${pt.data.url || 'about:blank'}`);
+    for (const pt of r.portals) lines.push(pt.type === 'device' ? `  - ${nameOf(pt)} (dispositivo ${(pt.data as unknown as { platform: string }).platform}: palco device)` : `  - ${nameOf(pt)} → ${pt.data.url || 'about:blank'}${free(pt)}`);
     return lines.join('\n');
   }
 
@@ -324,7 +339,7 @@ export class Commands {
         if (!name) throw new PalcoError('Uso: palco preset create "Nome" --command "..."');
         if (cfg.presets.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new PalcoError('Já existe.');
         const command = str(p.flags.command) ?? '';
-        const x: Preset = { id: uid(), name, command, agentType: guessType(command), chat: false, quickStart: true, maestro: false, color: randomColor() };
+        const x: Preset = { id: uid(), name, command, agentType: guessAgentType(command), chat: false, quickStart: true, maestro: false, color: randomColor() };
         cfg.presets.push(x);
         this.core.store.saveConfig();
         return show(x);
@@ -332,7 +347,7 @@ export class Commands {
       case 'set': {
         const x = byName(name);
         if (str(p.flags.name)) x.name = str(p.flags.name)!;
-        if (p.flags.command !== undefined) { x.command = str(p.flags.command) ?? ''; x.agentType = guessType(x.command); }
+        if (p.flags.command !== undefined) { x.command = str(p.flags.command) ?? ''; x.agentType = guessAgentType(x.command); }
         const chat = onoff(p.flags.chat), maestro = onoff(p.flags.maestro), qs = onoff(p.flags['quick-start']);
         if (chat !== undefined) x.chat = chat;
         if (maestro !== undefined) x.maestro = maestro;
@@ -374,7 +389,7 @@ export class Commands {
       if (!preset && cmd === undefined && !role && !p.pos[0] && !p.flags.dir) throw new PalcoError('--replace precisa de --preset, --command, --role, --dir ou um nome novo.');
       const patch: Partial<TerminalData> = {};
       if (preset) Object.assign(patch, { command: preset.command, agentType: preset.agentType, presetId: preset.id, color: preset.color });
-      if (cmd !== undefined) Object.assign(patch, { command: cmd, agentType: guessType(cmd) });
+      if (cmd !== undefined) Object.assign(patch, { command: cmd, agentType: guessAgentType(cmd) });
       if (role) patch.roleId = role.id;
       if (str(p.flags.dir)) patch.cwd = path.resolve(str(p.flags.dir)!);
       if (p.pos[0]) patch.name = p.pos[0];
@@ -383,24 +398,43 @@ export class Commands {
       return `${nameOf(node)} reiniciado com ${node.data.command || 'shell'}${role ? ` (role ${role.name})` : ''}. O histórico do chat não sobrevive; reapresente a tarefa com palco ask.`;
     }
 
-    const myPreset = me?.node.data.presetId ? this.core.store.config.presets.find((x) => x.id === me.node.data.presetId) : undefined;
-    const data = this.core.newTerminalData(ws, {
-      name: p.pos[0] || role?.name || 'Recruta',
-      preset: preset ?? (cmd === undefined ? myPreset : undefined),
-      command: cmd ?? (preset || myPreset ? undefined : me?.node.data.command),
-      cwd: str(p.flags.dir) ? path.resolve(str(p.flags.dir)!) : floor.id !== me?.node.floorId || ws.id !== me?.ws.id ? floor.dir : me?.node.data.cwd,
-      floorId: floor.id,
-      roleId: role?.id,
-      color: str(p.flags.color),
-      icon: str(p.flags.icon),
+    const { node, how } = this.hire(ws, floor, me, {
+      name: p.pos[0] || role?.name || 'Recruta', preset, command: cmd, role, dir: str(p.flags.dir),
+      color: str(p.flags.color), icon: str(p.flags.icon), band: str(p.flags.band),
     });
+    const addr = me ? this.core.displayName(node, me.ws) : nameOf(node);
+    return `Recrutado "${addr}"${how} (${this.describe(ws, node)}, andar ${floor.name}). Dê alguns segundos para o agente iniciar antes do primeiro ask.`;
+  }
+
+  private describe(ws: Workspace, node: PalcoNode<TerminalData>) {
+    const role = node.data.roleId ? this.core.sessions.findRole(ws, node.data.roleId) : undefined;
+    return `${node.data.command || 'shell'}${role ? `, role ${role.name}` : ''}`;
+  }
+
+  /** Opens a terminal next to whoever asked and ties it to them (or puts it in their band). */
+  private hire(ws: Workspace, floor: Floor, me: { ws: Workspace; node: PalcoNode<TerminalData> } | undefined, o: {
+    name: string; preset?: Preset; command?: string; role?: Role; dir?: string; color?: string; icon?: string; band?: string; worker?: boolean;
+  }) {
+    const myPreset = me?.node.data.presetId ? this.core.store.config.presets.find((x) => x.id === me.node.data.presetId) : undefined;
+    const copying = !o.preset && o.command === undefined;
+    const data = this.core.newTerminalData(ws, {
+      name: o.name,
+      preset: o.preset ?? (copying ? myPreset : undefined),
+      command: o.command ?? (o.preset || myPreset ? undefined : me?.node.data.command),
+      cwd: o.dir ? path.resolve(o.dir) : floor.id !== me?.node.floorId || ws.id !== me?.ws.id ? floor.dir : me?.node.data.cwd,
+      floorId: floor.id,
+      // a copy of the caller does the same work, it does not inherit the caller's part in the team
+      roleId: o.role?.id ?? (copying ? null : undefined),
+      color: o.color,
+      icon: o.icon,
+    });
+    if (copying || o.worker) data.maestro = false;
     const near = me && me.node.floorId === floor.id && me.ws.id === ws.id ? me.node : undefined;
     const node = this.core.addNode<TerminalData>(ws, 'terminal', data, { floorId: floor.id, near });
     let how = '';
-    const bandName = str(p.flags.band);
     const myBand = me ? this.core.bandOf(me.node.id) : undefined;
-    if (bandName) {
-      const { node: b } = this.core.byName(bandName, ws, ['band']);
+    if (o.band) {
+      const { node: b } = this.core.byName(o.band, ws, ['band']);
       (b.data as BandData).members.push(node.id);
       this.core.store.touch(ws);
       how = ` na band ${nameOf(b)}`;
@@ -412,9 +446,105 @@ export class Commands {
       this.core.connect(me.ws, me.node.id, node.id, { quiet: true });
       how = ', conectado a você';
     }
-    const addr = me ? this.core.displayName(node, me.ws) : nameOf(node);
-    this.core.log({ kind: 'recruit', from: me ? nameOf(me.node) : 'Você', fromId: me?.node.id, to: nameOf(node), toId: node.id, text: `recrutou ${nameOf(node)} (${data.command || 'shell'}${role ? `, role ${role.name}` : ''})` });
-    return `Recrutado "${addr}"${how} (${data.command || 'shell'}${role ? `, role ${role.name}` : ''}, andar ${floor.name}). Dê alguns segundos para o agente iniciar antes do primeiro ask.`;
+    this.core.log({ kind: 'recruit', from: me ? nameOf(me.node) : 'Você', fromId: me?.node.id, to: nameOf(node), toId: node.id, text: `recrutou ${nameOf(node)} (${this.describe(ws, node)})` });
+    return { node, how };
+  }
+
+  // ---------------------------------------------------------------- levels
+  /** Agents opened by `palco delegate`, for the per-floor limit. In memory: a restart starts the count again. */
+  private delegated = new Set<string>();
+  /** Agents with a delegated task in hand: idle on screen does not mean free yet. */
+  private working = new Set<string>();
+  /** Delegated agents that never got to work because they stopped on a prompt for the human. */
+  private stuck = new Set<string>();
+
+  private tierPreset(level: string) {
+    const { settings, presets } = this.core.store.config;
+    return presets.find((x) => x.id === settings.tiers?.[level as Tier]);
+  }
+
+  tiers() {
+    const row = (level: string, label: string) => {
+      const x = this.tierPreset(level);
+      return `  ${level.padEnd(9)} ${label.padEnd(8)}  ${x ? `${x.name}: ${x.command || '(shell)'}` : '(sem preset; escolha em Configurações > Quem faz o quê)'}`;
+    };
+    return ['Níveis de tarefa e quem atende cada um:', ...Object.entries(TIERS).map(([k, v]) => row(k, v))].join('\n');
+  }
+
+  async delegate(p: Parsed, ctx: Ctx, level: string | undefined) {
+    const task = p.pos.join(' ') || ctx.stdin || '';
+    if (!level || !Object.hasOwn(TIERS, level) || !task.trim()) {
+      throw new PalcoError('Uso: palco delegate --level easy|standard|hard|review "tarefa" [--name N] [--no-wait] [--timeout 30m]\n     palco review "o que revisar" [--timeout 30m]');
+    }
+    const timeoutMs = parseDuration(str(p.flags.timeout)) ?? 30 * 60_000;
+    const me = ctx.callerId ? this.caller(ctx) : undefined;
+    if (me && me.node.data.agentType !== 'shell' && !isMaestro(me.node)) {
+      throw new PalcoError('Só o maestro do andar (ou o usuário) delega e pede revisão. Faça a sua parte e devolva o resultado a quem pediu.');
+    }
+    const preset = this.tierPreset(level);
+    if (!preset) throw new PalcoError(`Nenhum preset escolhido para o nível "${level}". Escolha um em Configurações > Quem faz o quê (veja: palco tiers).`);
+    if (preset.agentType === 'shell' || !preset.command.trim()) throw new PalcoError(`O preset "${preset.name}" do nível "${level}" é um shell e executaria a tarefa como comando. Escolha um agente em Configurações > Quem faz o quê.`);
+
+    const ws = me?.ws ?? this.ctxWs(ctx);
+    const floor = ws.floors.find((f) => f.id === me?.node.floorId) ?? this.core.groundOf(ws);
+    const mates = (ws.nodes as PalcoNode<TerminalData>[]).filter((n) => n.type === 'terminal' && n.floorId === floor.id && n.id !== ctx.callerId && n.data.presetId === preset.id);
+    const name = str(p.flags.name);
+    // everything up to `working.add` is synchronous, so two delegates never pick the same agent
+    let node = mates.find((n) => (!name || nameOf(n).toLowerCase() === name.toLowerCase()) && n.data.command === preset.command && this.isFree(n, ctx));
+    const fresh = !node;
+    if (!node) {
+      // recruiting another would only stop at the same prompt
+      for (const n of mates) {
+        const s = this.core.sessions.get(n.id);
+        if (this.stuck.has(n.id) && s?.status === 'attention') throw waitingForHuman(nameOf(n), s);
+      }
+      const open = [...this.delegated].filter((id) => this.core.nodeById(id)?.floorId === floor.id && !this.core.sessions.get(id)?.exited);
+      if (open.length >= MAX_DELEGATED) throw new PalcoError(`Este andar já tem ${MAX_DELEGATED} agentes abertos por delegate. Espere um terminar ou dispense quem não precisa mais (palco dismiss "Nome").`);
+      node = this.hire(ws, floor, me, { name: name || preset.name, preset, worker: true }).node;
+      this.delegated.add(node.id);
+    }
+    const worker = node;
+    this.working.add(worker.id);
+    if (!fresh) this.stuck.delete(worker.id);
+    const release = () => { this.working.delete(worker.id); };
+    try {
+      const session = this.core.session(worker.id);
+      // a role that would be typed on its own goes together with the task, as one message
+      const role = session.pendingInitialPrompt;
+      session.pendingInitialPrompt = undefined;
+      if (fresh) {
+        try {
+          await this.core.waitReady(session, nameOf(worker));
+        } catch (e) {
+          session.pendingInitialPrompt = role;
+          if ((e as PalcoError).code === 3) this.stuck.add(worker.id);
+          // the command never opened: a dead card would only pile up
+          if ((e as PalcoError).code === 127) { this.core.removeNode(ws, worker.id); throw new PalcoError((e as Error).message); }
+          throw e;
+        }
+      }
+      const reply = this.core.askNode(ctx.callerId, { ws, node: worker }, task, {
+        timeoutMs, tag: `[nível ${level}] `, preface: role && `${role}\n\n`, detached: !!p.flags['no-wait'],
+        noAskBack: me?.node.data.agentType === 'shell',
+      });
+      if (p.flags['no-wait']) {
+        reply.catch((e) => this.core.log({ kind: 'blocked', to: nameOf(worker), toId: worker.id, text: (e as Error).message })).finally(release);
+        return `Tarefa entregue a "${nameOf(worker)}" (nível ${level}). Acompanhe com: palco check "${nameOf(worker)}"${me && isMaestro(me.node) ? '. A resposta dele chega como nova mensagem.' : ''}`;
+      }
+      const out = await reply;
+      release();
+      return `[${nameOf(worker)}, nível ${level}]\n${out}`;
+    } catch (e) {
+      release();
+      throw e;
+    }
+  }
+
+  private isFree(n: PalcoNode<TerminalData>, ctx: Ctx) {
+    const s = this.core.sessions.get(n.id);
+    return s?.status === 'idle' && !s.pendingInitialPrompt && !n.data.maestro && n.data.agentType !== 'shell'
+      && !this.working.has(n.id) && !this.core.waiters.some((w) => w.from === n.id || w.to === n.id)
+      && this.core.canReach(ctx.callerId, n.id) && !s.atShell;
   }
 
   dismiss(p: Parsed, ctx: Ctx) {
@@ -458,7 +588,10 @@ export class Commands {
         const floor = this.core.floorByName(ws, str(p.flags.floor)) ?? ws.floors.find((f) => f.id === me.node.floorId) ?? this.core.groundOf(ws);
         let members: string[];
         if (names.length) members = names.map((n) => this.core.reachable(ctx.callerId, n, ['terminal']).node.id);
-        else members = this.core.reach(me.node.id).agents.filter((a) => a.floorId === floor.id).map((a) => a.id);
+        else {
+          const r = this.core.reach(me.node.id);
+          members = r.agents.filter((a) => a.floorId === floor.id && !r.viaMaestro.has(a.id)).map((a) => a.id);
+        }
         if (!p.flags['without-me'] && floor.id === me.node.floorId && ws.id === me.ws.id) members.unshift(me.node.id);
         members = [...new Set(members)].filter((m) => !this.core.bandOf(m));
         if (members.length < 2) throw new PalcoError('Uma band precisa de pelo menos dois agentes livres (fora de outra band).');
@@ -564,10 +697,10 @@ export class Commands {
         if (!name) throw new PalcoError('Uso: palco partitura create "Nome" ["Agente"...]');
         const ids = new Set<string>([me.node.id]);
         const r = this.core.reach(me.node.id);
-        const agents = names.length ? names.map((n) => this.core.reachable(ctx.callerId, n, ['terminal']).node) : r.agents.filter((a) => a.floorId === me.node.floorId);
+        const agents = names.length ? names.map((n) => this.core.reachable(ctx.callerId, n, ['terminal']).node) : r.agents.filter((a) => a.floorId === me.node.floorId && !r.viaMaestro.has(a.id));
         agents.forEach((a) => ids.add(a.id));
-        r.notes.forEach((n) => ids.add(n.node.id));
-        r.bands.forEach((b) => { if (b.floorId === me.node.floorId) ids.add(b.id); });
+        r.notes.forEach((n) => { if (!r.viaMaestro.has(n.node.id)) ids.add(n.node.id); });
+        r.bands.forEach((b) => { if (b.floorId === me.node.floorId && !r.viaMaestro.has(b.id)) ids.add(b.id); });
         const nodes = me.ws.nodes.filter((n) => ids.has(n.id));
         const ox = Math.min(...nodes.map((n) => n.x)), oy = Math.min(...nodes.map((n) => n.y));
         const part: Partitura = {
@@ -807,11 +940,6 @@ export class Commands {
 
 function firstLine(s: string) {
   return s.split('\n').map((l) => l.replace(/^#+\s*/, '').trim()).find(Boolean)?.slice(0, 40);
-}
-
-function guessType(command: string): TerminalData['agentType'] {
-  const prog = command.trim().split(/\s+/).find((t) => !t.includes('='))?.split('/').pop() ?? '';
-  return ({ claude: 'claude_code', codex: 'codex', opencode: 'opencode', gemini: 'gemini', '': 'shell' } as Record<string, TerminalData['agentType']>)[prog] ?? 'custom';
 }
 
 export function parseDuration(s?: string) {
