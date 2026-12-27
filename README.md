@@ -94,9 +94,15 @@ O **Muse** (CLI da Meta) já entra com a função Crítico: procura defeito, cob
 
 Um cartão Shell nunca entra nessa regra: para um agente alcançar um terminal do sistema, você liga a corda.
 
+## Memória
+
+Orquestrador, Claude leve, padrão e forte abrem com `--strict-mcp-config`, sem os servidores MCP do seu Claude. Com uma dúzia deles instalados, um cartão cai de cerca de 1,5 GB para 0,15 GB. Para ter todas as ferramentas, use o preset Claude Code ou tire a opção do comando no painel do cartão. O navegador embutido só transmite enquanto aparece na tela e fecha depois de 5 minutos sem uso.
+
 ## NVIDIA no Shell
 
 Embaixo de cada cartão Shell dá para pedir em português ("ache os arquivos maiores que 1 GB"). Um modelo grátis da NVIDIA propõe **um** comando, com explicação e nível de risco. Você edita, aprova ou recusa. Nada roda sem a sua aprovação, e comando arriscado só passa pelo botão, nunca pelo Enter.
+
+**Duelo:** antes de você decidir, um segundo modelo da NVIDIA tenta achar o que pode dar errado no comando. Ele recebe o pedido, a pasta e o comando, só pode aumentar o risco mostrado e nunca aprova nada. Se ele não responder, vale a checagem local.
 
 Crie a chave em [build.nvidia.com](https://build.nvidia.com) e cole em Configurações. Ela fica em `~/.palco/nvidia.key` (arquivo `0600`).
 
